@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "conport-orca",
   "name": "ConPort SDD",
-  "version": "0.11.4",
+  "version": "0.11.5",
   "description": "Controls a ConPort project from Orca by SDD stage: epics in work with their spec and plan, specs waiting for a plan, ideas and team proposals, and epics outside SDD. Brainstorms an idea, plans and builds a spec, and starts the lead session of an epic in Claude Code, Codex or Cursor.",
   "license": "MIT",
   "homepage": "https://conport.app",
