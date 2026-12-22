@@ -46,7 +46,7 @@ import {
   taskPromptArgs
 } from './cli'
 import type { AgentKind, EpicSession, EpicTask, HandMode, Result, Roles, RowRef } from './protocol'
-import { HARNESS_MISSING_ACTION, refusalText } from './text'
+import { HARNESS_MISSING_ACTION, proposalFailure, proposalRefusal, refusalText } from './text'
 
 const SWITCHED = { match: 'terminal switch --terminal term-1 ', stdout: json({ ok: true, result: {} }) }
 
@@ -2478,6 +2478,70 @@ const PROPOSAL_CLOSED = { code: 'proposal_closed', message: `Proposal ${doc(301)
 const NOT_A_PROPOSAL = { code: 'not_a_proposal', message: `Document ${doc(301)} is not a proposal`, action: 'Press Refresh.' }
 /** A decline of a proposal whose idea an accept left and someone took up. */
 const PROPOSAL_ACCEPTED = { code: 'proposal_accepted', message: `Proposal ${doc(301)} already has its idea, and the idea is taken up`, action: 'Press Refresh.' }
+
+test('proposalFailure keeps every completed step and replaces only the CLI fact', () => {
+  for (const { code, message, what } of [
+    {
+      code: 'proposal_state_missing',
+      message: `${doc(301)} has no editable state line`,
+      what: `Proposal ${doc(301)}. The proposal has no editable state`
+    },
+    {
+      code: 'document_changed',
+      message: `Created task-60. Linked task-60 to ${doc(301)}. Updated the answer. The document changed.`,
+      what: `Created task-60. Linked task-60 to ${doc(301)}. Updated the answer. Proposal ${doc(301)}. The document changed`
+    },
+    {
+      code: 'expected_hash_missing',
+      message: 'Updated the answer. The write completed without protection. Further writes must wait until expected_hash forwarding is fixed.',
+      what: `Updated the answer. Proposal ${doc(301)}. The write completed without protection. Further writes must wait until expected_hash forwarding is fixed`
+    }
+  ]) {
+    assert.equal(proposalFailure({ code, message, action: '' }, 301)?.what, what, code)
+  }
+})
+
+test('refusedProposalNeverLaunches: both decisions keep the code and one corrective action', async () => {
+  const actions = {
+    expected_hash_required: 'Update your client.',
+    invalid_expected_hash: 'Copy document_hash from the original response into expected_hash unchanged.',
+    rendered_document_content: 'Read the document again with raw=true.',
+    document_changed: 'Read the document again and prepare the edit on its document_hash.',
+    expected_hash_missing: 'Read the document again to verify it.',
+    task_write_unknown: 'Verify the proposal, tasks and links before running the command again.',
+    document_hash_missing: 'Read again after the server is updated.',
+    proposal_state_missing: 'Restore the state line in the proposal.',
+    document_write_unknown: 'Read the document again to verify what was saved.'
+  }
+  for (const [code, fallback] of Object.entries(actions)) {
+    assert.equal(proposalRefusal(code, 301)?.action, fallback, code)
+    const cliAction = 'Check the saved proposal in ConPort.'
+    for (const [decision, action, expectedAction] of [
+      ['accept', cliAction, cliAction],
+      ['decline', cliAction, cliAction],
+      ['accept', '', fallback],
+      ['decline', '', fallback]
+    ] as const) {
+      const error = { code, message: 'Updated the answer. The edit stopped.', action }
+      const m = await launchMachine([{ match: `proposal ${decision} `, code: 1, stdout: json({ ok: false, error }) }])
+      const input = { project: HANDLE, root: m.f.root, doc: 301 }
+      const answer = decision === 'accept'
+        ? await m.worker.request('proposal.start', { ...input, agent: 'claude' })
+        : await m.worker.request('proposal.decline', { ...input, reason: 'Out of scope' })
+      assert.equal(m.created().length, 0)
+      assert.deepEqual(m.f.conportCalls().map(call => call[0]), decision === 'accept' ? ['epic', 'proposal'] : ['proposal'])
+      if (answer.ok) throw new Error(`${decision} ignored ${code}`)
+      assert.equal(answer.error.code, code)
+      assert.equal(answer.error.action, expectedAction, code)
+      const shown = refusalText(answer.error)
+      assert.equal(shown.action, expectedAction, code)
+      assert.match(shown.what, new RegExp(doc(301)), code)
+      assert.match(shown.what, /Updated the answer/, code)
+      doesNotMatch(shown.what, /The edit stopped/, code)
+      await m.worker.deactivate()
+    }
+  }
+})
 
 test('a refused accept opens nothing', async () => {
   for (const error of [PROPOSAL_CLOSED, NOT_A_PROPOSAL]) {

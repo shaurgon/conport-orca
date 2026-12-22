@@ -43,7 +43,7 @@ import {
   HARNESS_MISSING_ACTION,
   type PromptSubject,
   promptRefusal,
-  proposalRefusal,
+  proposalFailure,
   REFUSED,
   type SpecTarget
 } from './text'
@@ -655,7 +655,7 @@ export function createWorker(deps: WorkerDeps): {
       if (!command.ok) return command
       const accepted = await conport<{ task?: unknown }>(proposalAcceptArgs({ doc, project }), root)
       if (!accepted.ok) {
-        const said = proposalRefusal(accepted.error.code, doc)
+        const said = proposalFailure(accepted.error, doc)
         return said ? refuse(accepted.error.code, said) : accepted
       }
       const { task } = accepted.data
@@ -694,7 +694,7 @@ export function createWorker(deps: WorkerDeps): {
       if (why === '') return refuse('reason_missing', REFUSED.reasonMissing)
       const declined = await conport<unknown>(proposalDeclineArgs({ doc, project, reason: why }), root)
       if (declined.ok) return ok(null)
-      const said = proposalRefusal(declined.error.code, doc)
+      const said = proposalFailure(declined.error, doc)
       return said ? refuse(declined.error.code, said) : declined
     })
 

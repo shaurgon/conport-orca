@@ -362,15 +362,44 @@ export type PromptSubject =
   | { command: 'idea'; task: number }
   | { command: 'spec'; target: SpecTarget }
 
-/**
- * A refusal of `conport proposal accept|decline` in the panel's words; undefined for a code the
- * panel words by `refusalText`.
- */
+/** A write may already have succeeded. Refresh and retry is unsafe for these refusals. */
+const PROPOSAL_WRITES = new Map<string, FailureText>([
+  ['expected_hash_required', { what: 'The edit needs the original document hash', action: 'Update your client.' }],
+  ['invalid_expected_hash', {
+    what: 'The original document hash is invalid',
+    action: 'Copy document_hash from the original response into expected_hash unchanged.'
+  }],
+  ['rendered_document_content', { what: 'The edit includes display text', action: 'Read the document again with raw=true.' }],
+  ['document_changed', { what: 'The document changed', action: 'Read the document again and prepare the edit on its document_hash.' }],
+  ['expected_hash_missing', {
+    what: 'The write completed without protection. Further writes must wait until expected_hash forwarding is fixed',
+    action: 'Read the document again to verify it.'
+  }],
+  ['task_write_unknown', {
+    what: 'The task or link change could not be confirmed',
+    action: 'Verify the proposal, tasks and links before running the command again.'
+  }],
+  ['document_hash_missing', { what: 'The server returned no document hash', action: 'Read again after the server is updated.' }],
+  ['proposal_state_missing', { what: 'The proposal has no editable state', action: 'Restore the state line in the proposal.' }],
+  ['document_write_unknown', { what: 'The write could not be confirmed', action: 'Read the document again to verify what was saved.' }]
+])
+
+/** A refusal of either decision, in the panel's words. */
 export function proposalRefusal(code: string, doc: number): FailureText | undefined {
   if (code === 'not_a_proposal') return REFUSED.notAProposal(doc)
   if (code === 'proposal_closed') return REFUSED.proposalClosed(doc)
   if (code === 'proposal_accepted') return REFUSED.proposalAccepted(doc)
-  return undefined
+  const write = PROPOSAL_WRITES.get(code)
+  if (!write) return undefined
+  return { what: `Proposal doc-${doc}. ${write.what}`, action: write.action }
+}
+
+/** withProgress prefixes the CLI fact with completed steps. Keep those even if the state change failed. */
+export function proposalFailure(error: { code: string; message: string; action: string }, doc: number): FailureText | undefined {
+  const text = proposalRefusal(error.code, doc)
+  if (!text || !PROPOSAL_WRITES.has(error.code)) return text
+  const progress = /^(?:(?:Created |Linked |Cancelled |Added |Inserted |Updated |Deleted |Set )[^.]+\. )+/.exec(error.message)?.[0]
+  return { what: `${progress ?? ''}${text.what}`, action: error.action || text.action }
 }
 
 /**
@@ -525,6 +554,8 @@ export const OWN_REFUSALS: ReadonlySet<string> = new Set([
 
 /** What a refused action of the panel says: its own words, or the CLI's code said in the panel's words. */
 export function refusalText(refusal: { code: string; message: string; action: string }): FailureText {
+  const write = PROPOSAL_WRITES.get(refusal.code)
+  if (write) return { what: refusal.message || write.what, action: refusal.action || write.action }
   if (OWN_REFUSALS.has(refusal.code)) return { what: refusal.message || refusal.code, action: refusal.action }
   // The worker words the action itself; its message carries the error of Node after the program.
   if (refusal.code === 'spawn_failed') {

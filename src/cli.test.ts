@@ -3,6 +3,7 @@
 // The assert of orca/testing is Node's, but its typings leave doesNotMatch out.
 import { doesNotMatch } from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
 import { assert, test } from 'orca/testing'
 import { HANDLE } from '../test/fixtures'
 import * as cli from './cli'
@@ -35,8 +36,11 @@ const OTHER_ROLES: Roles = {
   finalReviewer: 'final_reviewer-2'
 }
 
-test('the CLI is started by npx at the pinned release', () => {
-  assert.deepEqual(CONPORT, ['npx', '-y', `conport@${CLI_VERSION}`])
+test('passesWrapperVersion: npx runs the pinned CLI with the plugin version before the command', () => {
+  const { version } = JSON.parse(readFileSync(new URL('../orca-plugin.json', import.meta.url), 'utf8'))
+  assert.deepEqual([...CONPORT, ...sddListArgs(HANDLE)], [
+    'npx', '-y', `conport@${CLI_VERSION}`, `--caller=conport-orca/${version}`, 'sdd', 'list', '-p', HANDLE, '--json'
+  ])
 })
 
 test('the default roles are the types of the conport plugin, and the fixer is never chosen', () => {

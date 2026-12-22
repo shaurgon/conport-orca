@@ -1,11 +1,12 @@
 // The command lines of the conport CLI and how its answers read. No Node imports: pure.
 import type { HandMode, IdeaRow, Refusal, Result, Roles, TakeOver } from './protocol'
+import { PLUGIN_VERSION } from './version'
 
 /** The conport CLI release the panel runs: kept equal to the CLI of the same repository. */
-export const CLI_VERSION = '0.22.0'
+export const CLI_VERSION = '0.23.0'
 
 /** How the CLI is started, as the person would type it. */
-export const CONPORT = ['npx', '-y', `conport@${CLI_VERSION}`]
+export const CONPORT = ['npx', '-y', `conport@${CLI_VERSION}`, `--caller=conport-orca/${PLUGIN_VERSION}`]
 
 /** A child process's exit, or why it never ran. */
 export interface ProcessResult {
