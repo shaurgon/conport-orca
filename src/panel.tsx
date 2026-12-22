@@ -53,16 +53,20 @@ import type {
   Result,
   Roles,
   RowRef,
+  RowSession,
   SddList,
   SpecRow,
+  StartWord,
   SubagentList,
   TakenList
 } from './protocol'
 import {
   ACTION,
   FULL_READ_MS,
+  holdsRow,
   ideaRows,
   isProposal,
+  launchesKey,
   leadOf,
   ledByOther,
   needsFullRead,
@@ -72,6 +76,7 @@ import {
   takenRows
 } from './sdd'
 import {
+  AGAIN_REFUSALS,
   AGENT_MISSING_ACTION,
   BIND_PROJECT,
   BIND_PROJECT_NO_FILES,
@@ -108,6 +113,7 @@ import {
   startNotice,
   TAKE_OVER_CONFIRM,
   TAKE_OVER_NOTE,
+  TAKE_OVER_AGREED,
   takeOverQuestion,
   TASK_STATUS,
   taskCounts,
@@ -133,12 +139,12 @@ interface Choice {
  * What the sheet opened over the sections is for: an idea or a proposal to brainstorm, a spec to
  * plan and build, a proposal to decline, or a task to hand to an agent. A test of `kind` narrows
  * to the member of each. `takeOver`: the person said yes to taking over an idea or the epic of a
- * spec another person leads.
+ * spec another person leads; `agreed`: to starting on a row another session has in progress.
  */
 type Sheet =
-  | { kind: 'idea'; idea: IdeaRow; takeOver?: true }
+  | { kind: 'idea'; idea: IdeaRow; takeOver?: true; agreed?: true }
   | { kind: 'proposal'; proposal: ProposalRow }
-  | { kind: 'spec'; spec: SpecRow; takeOver?: true }
+  | { kind: 'spec'; spec: SpecRow; takeOver?: true; agreed?: true }
   | { kind: 'decline'; proposal: ProposalRow }
   | { kind: HandMode; task: IdeaRow }
 
@@ -212,6 +218,13 @@ let epicLoad = 0
 
 /** The reads of the list under way in this run of the panel: a tick starts none while one runs. */
 let reading = new Set<symbol>()
+/** The live launches the last light read named: with others, the terminals of the rows are read again. */
+let seenLaunches = '[]'
+/**
+ * The refused start once more, on the person's word: offered beside a refusal of a row that is
+ * taken. It is that of the last action, and goes with it.
+ */
+let startAgain: (() => Promise<void>) | null = null
 /** When the list was last read in full, by `Date.now()`. */
 let lastFull = 0
 
@@ -292,11 +305,29 @@ function otherLeadOf(then: Sheet): Assignee | null {
   return null
 }
 
-/** The sheet a yes to taking over a row another person leads opens: its start lets the agent take it over. */
-const takenOver = (then: Sheet): Sheet => (then.kind === 'idea' || then.kind === 'spec' ? { ...then, takeOver: true } : then)
+/**
+ * The sheet a yes to Take over opens: its start goes on though another session has the row in
+ * progress, and lets the agent take over what another person leads.
+ */
+const takenOver = (then: Sheet, foreign: boolean): Sheet =>
+  then.kind === 'idea' || then.kind === 'spec' ? { ...then, agreed: true, ...(foreign ? { takeOver: true as const } : {}) } : then
 
-/** What a start of the sheet adds to its request: the take over the person said yes to, else nothing. */
-const takeOverFlag = (open: Sheet): { takeOver?: true } => ((open.kind === 'idea' || open.kind === 'spec') && open.takeOver ? { takeOver: true } : {})
+/** What a start of the sheet adds to its request: what the person said yes to, else nothing. */
+const wordOf = (open: Sheet, again: boolean): StartWord => ({
+  ...((open.kind === 'idea' || open.kind === 'spec') && open.takeOver ? { takeOver: true } : {}),
+  ...(again ? { again: true } : {})
+})
+
+/**
+ * Asks for a start; one the person `agreed` to by Take over is asked again with `again` when it is
+ * refused for what they agreed to. An agent open on this machine, which the panel may not have seen
+ * yet, is no part of that: its refusal is shown.
+ */
+async function askStart<T>(agreed: boolean, word: StartWord, request: (word: StartWord) => Promise<Result<T>>): Promise<Result<T>> {
+  const answer = await request(word)
+  if (answer.ok || !agreed || word.again || !TAKE_OVER_AGREED.has(answer.error.code)) return answer
+  return request({ ...word, again: true })
+}
 
 function setOpened(epic: number | null): void {
   const root = read(chosen)
@@ -305,10 +336,19 @@ function setOpened(epic: number | null): void {
   set(openEpics, epic === null ? others : { ...others, [root]: epic })
 }
 
-/** Runs an action of the panel; its answer is drawn only while `still()` holds when it comes. */
-async function act<T>(call: () => Promise<Result<T>>, then: (data: T) => void, still: () => boolean = () => true): Promise<boolean> {
+/**
+ * Runs an action of the panel; its answer is drawn only while `still()` holds when it comes.
+ * `again` starts the same once more on a row that turns out to be taken.
+ */
+async function act<T>(
+  call: () => Promise<Result<T>>,
+  then: (data: T) => void,
+  still: () => boolean = () => true,
+  again: (() => Promise<void>) | null = null
+): Promise<boolean> {
   set(busy, true)
   set(refusal, null)
+  startAgain = again
   let done = false
   try {
     const answer = await call()
@@ -404,6 +444,19 @@ async function loadEpic({ afterStart = false }: { afterStart?: boolean } = {}): 
   if (choice !== null) await loadSubagents(target.root, choice.harness)
 }
 
+/** Reads the session of the open epic again, the screen as it is: its agent may have come or gone. */
+async function refreshSession(): Promise<void> {
+  const target = ref()
+  if (target === null || read(session) === null) return
+  const mine = epicLoad
+  const state = await plugin.request('epic.session', target, SLOW)
+  if (mine !== epicLoad || !state.ok) return
+  set(session, state)
+  // An agent of another harness, started by a bot: the types of its roles are read too.
+  const choice = choiceOf()
+  if (choice !== null) await loadSubagents(target.root, choice.harness)
+}
+
 /** The agents found on this machine that can be told a task: those the sheet offers. */
 const taskAgents = (list: AgentKind[]): AgentKind[] => list.filter((a) => a.found && TASK_AGENTS.includes(a.id))
 
@@ -423,7 +476,7 @@ function rowKey(row: SddRow): string {
   }
 }
 
-/** The row a terminal of this host can belong to, as the worker names it; null for one that has none. */
+/** The row a terminal of this host can belong to, as the worker names it; null for a proposal, which has none. */
 function rowRef(row: SddRow): RowRef | null {
   switch (row.kind) {
     case 'idea':
@@ -434,23 +487,26 @@ function rowRef(row: SddRow): RowRef | null {
         : { kind: 'epic', id: row.spec.epic, spec: row.spec.doc, idea: row.spec.idea }
     case 'epic':
       return { kind: 'epic', id: row.epic.id, spec: row.epic.spec, idea: row.epic.idea }
+    case 'task':
+      return { kind: 'task', id: row.task.id }
     default:
       return null
   }
 }
 
 /**
- * The rows whose live terminal this host may have: an idea waiting or in progress, a spec — whose
- * plan only the host that opened its terminal knows is being written — and every epic In work,
- * which inherits the terminal of its spec or its idea.
+ * The rows whose live terminal this host may have: an idea or a task outside SDD that is not
+ * blocked, a spec — whose plan only the host that opened its terminal knows is being written — and
+ * every epic In work, which inherits the terminal of its spec or its idea.
  */
-function sessionRows(list: SddList, takenNow: Set<number>): SddRow[] {
+function sessionRows(list: SddList): SddRow[] {
   return [
     ...list.ideas
-      .filter((idea) => idea.status === 'TODO' || (idea.status === 'IN_PROGRESS' && !idea.changes_requested))
+      .filter((idea) => idea.status !== 'BLOCKED')
       .map((idea): SddRow => ({ kind: 'idea', idea })),
     ...list.specs.map((spec): SddRow => ({ kind: 'spec', spec })),
-    ...list.in_work.filter((epic) => epic.reason === null).map((epic): SddRow => ({ kind: 'epic', epic }))
+    ...list.in_work.filter((epic) => epic.reason === null).map((epic): SddRow => ({ kind: 'epic', epic })),
+    ...list.outside.flatMap((epic) => epic.tasks.filter((task) => task.status !== 'BLOCKED').map((task): SddRow => ({ kind: 'task', task })))
   ]
 }
 
@@ -467,21 +523,18 @@ async function readSessions(only?: ReadonlySet<string>): Promise<void> {
   if (!list?.ok || root === null) return
   const mine = projectLoad
   const project = list.data.project
-  const rows = sessionRows(list.data, taken()).filter((row) => only === undefined || only.has(rowKey(row)))
-  const answers = await Promise.all(
-    rows.map(async (row): Promise<[string, boolean]> => {
-      const target = rowRef(row)
-      if (target === null) return [rowKey(row), false]
-      try {
-        const answer = await plugin.request('row.session', { project, root, row: target }, SLOW)
-        return [rowKey(row), answer.ok && answer.data.terminal !== null]
-      } catch {
-        return [rowKey(row), false]
-      }
-    })
-  )
+  const rows = sessionRows(list.data).filter((row) => only === undefined || only.has(rowKey(row)))
+  let sessions: RowSession[] = []
+  if (rows.length > 0) {
+    try {
+      const answer = await plugin.request('rows.sessions', { project, root, rows: rows.flatMap((row) => rowRef(row) ?? []) }, SLOW)
+      if (answer.ok) sessions = answer.data
+    } catch {
+      // A worker that did not answer: no row is known to have its terminal here.
+    }
+  }
   if (mine !== projectLoad) return
-  const found = Object.fromEntries(answers)
+  const found = Object.fromEntries(rows.map((row, index) => [rowKey(row), holdsRow(row, sessions[index] ?? { terminal: null, mode: null })]))
   set(terminals, only === undefined ? found : { ...read(terminals), ...found })
 }
 
@@ -623,11 +676,17 @@ async function tick(): Promise<void> {
   if (mine !== projectLoad || !answer.ok || !now?.ok) return
   const before = takenRows(now.data, read(takenList))
   set(takenList, answer.data)
+  // An agent a bot started, or one that has left: the terminals of the rows are asked for anew.
+  const launches = launchesKey(answer.data)
+  const moved = launches !== seenLaunches
+  seenLaunches = launches
+  if (moved) void refreshSession()
   dropReleasedTakeOver()
   if (needsFullRead(now.data, answer.data)) return readList()
+  if (moved) return readSessions()
   const after = takenRows(now.data, answer.data)
   const changed = new Set(
-    sessionRows(now.data, after)
+    sessionRows(now.data)
       .filter((row) => {
         const id = row.kind === 'idea' ? row.idea.id : row.kind === 'epic' ? row.epic.id : row.kind === 'spec' ? row.spec.epic : null
         return id !== null && before.has(id) !== after.has(id)
@@ -648,6 +707,7 @@ async function loadProject({ keepSheet = false }: { keepSheet?: boolean } = {}):
   set(sdd, null)
   set(listError, null)
   set(takenList, null)
+  seenLaunches = '[]'
   set(terminals, {})
   set(page, null)
   set(agents, null)
@@ -794,9 +854,10 @@ function roleLists(choice: Choice): RoleLists | null {
 
 /**
  * Starts the open epic as chosen, then reads its session and its tasks again; `takeOver` when the
- * person said yes to taking over an epic another person leads.
+ * person said yes to taking over an epic another person leads, `agreed` to Take over at all, `again`
+ * to one more agent on a taken one.
  */
-async function start({ takeOver = false }: { takeOver?: boolean } = {}): Promise<void> {
+async function start({ takeOver = false, again = false, agreed = false }: StartWord & { agreed?: boolean } = {}): Promise<void> {
   const target = ref()
   const choice = choiceOf()
   const lists = choice === null ? null : roleLists(choice)
@@ -804,7 +865,10 @@ async function start({ takeOver = false }: { takeOver?: boolean } = {}): Promise
   set(confirmAgain, false)
   const key = epicKey(target.root, target.epic)
   const opened = await act(
-    () => plugin.request('epic.start', { ...target, harness: choice.harness, roles: lists.roles, ...(takeOver ? { takeOver: true } : {}) }, SLOW),
+    () =>
+      askStart(agreed, { ...(takeOver ? { takeOver: true } : {}), ...(again ? { again: true } : {}) }, (word) =>
+        plugin.request('epic.start', { ...target, harness: choice.harness, roles: lists.roles, ...word }, SLOW)
+      ),
     () => {
       set(started, key)
       set(notice, startNotice(target.epic))
@@ -812,9 +876,11 @@ async function start({ takeOver = false }: { takeOver?: boolean } = {}): Promise
       const { [key]: _sent, ...others } = read(choices)
       set(choices, others)
     },
-    () => sameRef(target, ref())
+    () => sameRef(target, ref()),
+    () => start({ takeOver, again: true })
   )
-  if (opened) await loadEpic({ afterStart: true })
+  if (opened) return loadEpic({ afterStart: true })
+  if (read(refusal)?.code === 'already_started') await Promise.all([refreshSession(), readSessions(new Set([`epic-${target.epic}`]))])
 }
 
 /** Asks the worker to bring the terminal of the open epic's live session to the front. */
@@ -910,8 +976,8 @@ async function submitDecline(proposal: ProposalRow): Promise<void> {
   if (done) await readList()
 }
 
-/** Opens the agent of the sheet in a terminal of the project root, with the task of the sheet. */
-async function submitSheet(): Promise<void> {
+/** Opens the agent of the sheet in a terminal of the project root, with the task of the sheet; `again` on a taken row. */
+async function submitSheet(again = false): Promise<void> {
   const open = openSheetOf()
   const agent = read(sheetAgent)
   const project = handle()
@@ -927,42 +993,50 @@ async function submitSheet(): Promise<void> {
     set(notice, text)
     rememberAgent(agent)
   }
+  const word = wordOf(open, again)
+  const agreed = (open.kind === 'idea' || open.kind === 'spec') && open.agreed === true
+  const oneMore = (): Promise<void> => submitSheet(true)
   let opened: boolean
   switch (open.kind) {
     case 'idea': {
       const task = open.idea.id
       opened = await act(
-        () => plugin.request('idea.start', { project, root, task, agent, ...takeOverFlag(open) }, SLOW),
+        () => askStart(agreed, word, (said) => plugin.request('idea.start', { project, root, task, agent, ...said }, SLOW)),
         () => done(ideaNotice(task, name)),
-        still
+        still,
+        oneMore
       )
       break
     }
     case 'proposal': {
       const { doc } = open.proposal
-      opened = await act(() => plugin.request('proposal.start', { project, root, doc, agent }, SLOW), (data) => done(ideaNotice(data.task, name)), still)
+      opened = await act(() => plugin.request('proposal.start', { project, root, doc, agent, ...word }, SLOW), (data) => done(ideaNotice(data.task, name)), still, oneMore)
       break
     }
     case 'spec': {
       const target = open.spec.epic === null ? { doc: open.spec.doc } : { epic: open.spec.epic }
       opened = await act(
-        () => plugin.request('spec.start', { project, root, target, agent, ...takeOverFlag(open) }, SLOW),
+        () => askStart(agreed, word, (said) => plugin.request('spec.start', { project, root, target, agent, ...said }, SLOW)),
         () => done(specNotice(target, name)),
-        still
+        still,
+        oneMore
       )
       break
     }
     default: {
       const { kind: mode, task } = open
       opened = await act(
-        () => plugin.request('task.hand', { project, root, task: task.id, agent, mode }, SLOW),
+        () => plugin.request('task.hand', { project, root, task: task.id, agent, mode, ...word }, SLOW),
         () => done(handNotice(task.id, mode, name)),
-        still
+        still,
+        oneMore
       )
     }
   }
   // The row the agent just took moves: the list is read again right away.
-  if (opened) await readList()
+  if (opened) return readList()
+  // Taken by an agent this panel had not seen: its row shows the terminal once the sheet is closed.
+  if (still() && read(refusal)?.code === 'already_started') await readSessions()
 }
 
 /**
@@ -988,8 +1062,11 @@ export function setup(ctx: PanelContext): () => void {
   return () => clearInterval(timer)
 }
 
-/** A refused action: said in the panel's words by its code, never in the words the CLI prints for a terminal. */
-function RefusalBox({ error }: { error: Refusal }) {
+/**
+ * A refused action: said in the panel's words by its code, never in the words the CLI prints for a
+ * terminal. `again` starts what was refused all the same.
+ */
+function RefusalBox({ error, again = null }: { error: Refusal; again?: (() => Promise<void>) | null }) {
   const text = refusalText(error)
   return (
     <Callout tone="danger" icon="error" title={text.what}>
@@ -998,6 +1075,13 @@ function RefusalBox({ error }: { error: Refusal }) {
         <Text muted size="xs">
           <Code>{error.code}</Code>
         </Text>
+        {again === null ? null : (
+          <Row>
+            <Button size="xs" variant="outline" icon="play" disabled={read(busy)} onPress={again}>
+              Start again
+            </Button>
+          </Row>
+        )}
       </Stack>
     </Callout>
   )
@@ -1462,7 +1546,7 @@ function TakeOverBox({ then }: { then: Sheet }) {
         <Stack gap="xs">
           <Text size="xs">{TAKE_OVER_NOTE}</Text>
           <Row gap="xs">
-            <Button variant="solid" tone="accent" disabled={!canHand()} onPress={() => openSheet(lead === null ? then : takenOver(then))}>
+            <Button variant="solid" tone="accent" disabled={!canHand()} onPress={() => openSheet(takenOver(then, lead !== null))}>
               Yes, take over
             </Button>
             <Button variant="ghost" onPress={() => setTakeOver(null)}>
@@ -1540,7 +1624,7 @@ function DeclineCard({ text }: { text: { title: string; description: string } })
             <Button variant="ghost" onPress={() => setSheet(null)}>
               Cancel
             </Button>
-            <Button variant="solid" tone="danger" disabled={read(busy) || empty} onPress={submitSheet}>
+            <Button variant="solid" tone="danger" disabled={read(busy) || empty} onPress={() => submitSheet()}>
               Decline
             </Button>
           </Row>
@@ -1594,7 +1678,7 @@ function SheetCard({ open }: { open: Sheet }) {
               tone="accent"
               icon="terminal"
               disabled={read(busy) || read(sheetAgent) === null}
-              onPress={submitSheet}
+              onPress={() => submitSheet()}
             >
               Open in terminal
             </Button>
@@ -1722,7 +1806,7 @@ function StartPart({ row, state, choice, taken }: { row: InWorkRow; state: EpicS
             <Stack gap="xs">
               <Text size="xs">{RESTART_NOTE}</Text>
               <Row gap="xs">
-                <Button variant="solid" tone="accent" disabled={blocked} onPress={() => start()}>
+                <Button variant="solid" tone="accent" disabled={blocked} onPress={() => start({ again: true })}>
                   Yes, start
                 </Button>
                 <Button variant="ghost" onPress={() => set(confirmAgain, false)}>
@@ -1750,7 +1834,7 @@ function StartPart({ row, state, choice, taken }: { row: InWorkRow; state: EpicS
             <Stack gap="xs">
               <Text size="xs">{TAKE_OVER_NOTE}</Text>
               <Row gap="xs">
-                <Button variant="solid" tone="accent" disabled={blocked} onPress={() => start({ takeOver: lead !== null })}>
+                <Button variant="solid" tone="accent" disabled={blocked} onPress={() => start({ takeOver: lead !== null, agreed: true })}>
                   Yes, take over
                 </Button>
                 <Button variant="ghost" onPress={() => set(confirmAgain, false)}>
@@ -1890,10 +1974,11 @@ export default function Panel() {
   const list = read(sdd)
   const failed = read(refusal) ?? read(listError) ?? (list && !list.ok ? list.error : null)
   const message = read(notice)
+  const again = failed !== null && failed === read(refusal) && AGAIN_REFUSALS.has(failed.code) ? startAgain : null
   return (
     <Stack gap="md">
       <Header />
-      {failed ? <RefusalBox error={failed} /> : null}
+      {failed ? <RefusalBox error={failed} again={again} /> : null}
       {message ? (
         <Callout key="notice" tone="accent" icon="terminal" title="Done">
           {message}

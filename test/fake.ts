@@ -69,51 +69,6 @@ export function json(value: unknown): FakeAnswer['stdout'] {
   return JSON.stringify(value)
 }
 
-/** The text the fake conport prints for a `prompt` call no answer of its scenario matches. */
-export function promptText(args: readonly string[]): string {
-  return `The task of: ${args.join(' ')}\nIt's "one" argument: $HOME \`x\``
-}
-
-/** What the fake conport answers when `conport prompt <command>` refuses with `code`, in the CLI's English. */
-export function promptRefused(command: 'epic' | 'task' | 'idea' | 'spec', code: string): FakeAnswer {
-  const message = `${code.replace(/_/g, ' ')}, as the CLI words it`
-  const action = 'do what the CLI says'
-  return {
-    match: `prompt ${command} `,
-    code: 2,
-    stdout: json({ ok: false, error: { code, message, action } }),
-    stderr: `${code}: ${message} — ${action}\n`
-  }
-}
-
-/** A row of `orca worktree list`: a working copy of the fake repository on `branch`, or on none. */
-export interface WorktreeRow {
-  repoId: string
-  path: string
-  branch: string | null
-  isMainWorktree: boolean
-}
-
-export function worktreeRow(path: string, branch: string | null, isMainWorktree = false): WorktreeRow {
-  return { repoId: 'repo-focus', path, branch: branch === null ? null : `refs/heads/${branch}`, isMainWorktree }
-}
-
-/** What the fake orca answers when asked for the working copies of the repository at `root`. */
-export function worktreeList(root: string, rows: WorktreeRow[], truncated = false): FakeAnswer {
-  return {
-    match: `worktree list --repo path:${root} `,
-    stdout: json({ ok: true, result: { worktrees: rows, totalCount: rows.length + (truncated ? 1 : 0), truncated } })
-  }
-}
-
-/** What the fake orca answers when asked for the terminals of the working copy at `path`. */
-export function terminalList(path: string, terminals: unknown[], truncated = false): FakeAnswer {
-  return {
-    match: `terminal list --worktree path:${path} `,
-    stdout: json({ ok: true, result: { terminals, totalCount: terminals.length + (truncated ? 1 : 0), truncated } })
-  }
-}
-
 /** Waits until `ready()` holds, checking every few milliseconds; fails after `limitMs`. */
 export async function until(ready: () => boolean, limitMs = 3_000): Promise<void> {
   const deadline = Date.now() + limitMs
@@ -176,7 +131,6 @@ export function fake(conport: FakeAnswer[], orca?: Answers, git?: Answers): Fake
       results: {
         'workspace.readContext': { branch: 'feature', displayName: 'feature', terminals: [] },
         'workspace.list': { workspaces, truncated: false },
-        'terminal.create': { terminalId: 'term-1' },
         ...results
       }
     })

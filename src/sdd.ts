@@ -2,7 +2,7 @@
 // rows taken in another session, when the list is read again in full, and what each row offers.
 // Pure: no Node, no orca.
 import { handMode } from './cli'
-import type { Assignee, IdeaRow, InWorkRow, OpenStatus, ProposalRow, SddList, SpecRow, TakenList } from './protocol'
+import type { Assignee, IdeaRow, InWorkRow, OpenStatus, ProposalRow, RowSession, SddList, SpecRow, TakenList } from './protocol'
 
 /** How often the panel reads the rows in progress while it is visible: the light read. */
 export const POLL_TAKEN_MS = 60_000
@@ -121,6 +121,23 @@ export function leadOf(id: number, row: { assignee?: Assignee | null }, taken: T
   return row.assignee ?? null
 }
 
+/**
+ * Whether the live terminal of a row holds it now. A task goes through stages, and an agent holds
+ * only its own: the one who did the task holds neither its review nor its fixes, as the CLI starts
+ * them. A terminal nothing tells the purpose of was opened for the work.
+ */
+export function holdsRow(row: SddRow, { terminal, mode }: RowSession): boolean {
+  if (terminal === null) return false
+  const task = row.kind === 'idea' ? row.idea : row.kind === 'task' ? row.task : null
+  const stage = task === null ? null : handMode(task)
+  const held = mode === 'review' || mode === 'fix' ? mode : 'work'
+  return held === (stage === 'review' || stage === 'fix' ? stage : 'work')
+}
+
+/** The live launches of a light read as one value: another value, and the terminals of the rows are read again. */
+export const launchesKey = (taken: TakenList): string =>
+  JSON.stringify(taken.launches.map(({ row, mode, terminal }) => [row, mode, terminal]))
+
 /** Show terminal when this host has the live terminal of the row, else Take over. */
 const takenAction = (hasTerminal: boolean): string => (hasTerminal ? ACTION.showTerminal : ACTION.takeOver)
 
@@ -131,15 +148,15 @@ const takenAction = (hasTerminal: boolean): string => (hasTerminal ? ACTION.show
 export function rowActions(row: SddRow, taken: boolean, hasTerminal: boolean): string[] {
   switch (row.kind) {
     case 'idea': {
-      // Taken first: the light read is newer than the stage the list holds. Then in review or back
-      // from it, then blocked, then a terminal of this host, then a brainstorm of an idea to do.
+      // Taken first: the light read is newer than the stage the list holds. Then a terminal of this
+      // host whose agent is at the stage of the idea, unless it is blocked; then what the stage offers.
       const { idea } = row
       if (taken) return [takenAction(hasTerminal)]
       const mode = handMode(idea)
+      if (hasTerminal && idea.status !== 'BLOCKED') return [ACTION.showTerminal]
       if (mode === 'fix') return [ACTION.fix]
       if (mode === 'review') return [ACTION.review]
       if (idea.status === 'BLOCKED') return []
-      if (hasTerminal) return [ACTION.showTerminal]
       return idea.status === 'TODO' ? [ACTION.brainstorm] : []
     }
     case 'proposal':
@@ -150,6 +167,7 @@ export function rowActions(row: SddRow, taken: boolean, hasTerminal: boolean): s
       if (row.epic.reason !== null) return []
       return [taken || hasTerminal ? takenAction(hasTerminal) : ACTION.start]
     case 'task': {
+      if (hasTerminal) return [ACTION.showTerminal]
       const mode = handMode(row.task)
       return mode === null ? [] : [{ do: ACTION.hand, review: ACTION.review, fix: ACTION.fix }[mode]]
     }

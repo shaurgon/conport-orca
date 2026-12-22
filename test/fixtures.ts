@@ -3,7 +3,6 @@
 import { DEFAULT_ROLES } from '../src/cli'
 import type {
   AgentKind,
-  EpicList,
   EpicSession,
   EpicTask,
   Milestone,
@@ -23,52 +22,6 @@ export const RELEASE: Milestone = {
   is_release: true,
   ready_to_close: false,
   open_epics: 2
-}
-
-export const EPIC_LIST: EpicList = {
-  project: HANDLE,
-  epics: [
-    {
-      id: 7,
-      title: 'Search by meaning',
-      status: 'IN_PROGRESS',
-      progress: { open: 5, total: 6 },
-      milestone: RELEASE,
-      runnable: true,
-      reason: null,
-      ready: false
-    },
-    {
-      id: 9,
-      title: 'Archive export',
-      status: 'TODO',
-      progress: { open: 3, total: 3 },
-      milestone: RELEASE,
-      runnable: false,
-      reason: 'no plan',
-      ready: false
-    },
-    {
-      id: 10,
-      title: 'Audit log',
-      status: 'TODO',
-      progress: { open: 0, total: 0 },
-      milestone: null,
-      runnable: false,
-      reason: 'no spec',
-      ready: false
-    },
-    {
-      id: 15,
-      title: 'Offline mode',
-      status: 'TODO',
-      progress: { open: 4, total: 4 },
-      milestone: null,
-      runnable: true,
-      reason: null,
-      ready: false
-    }
-  ]
 }
 
 /**
@@ -131,14 +84,15 @@ export const SDD_LIST: SddList = {
 /** A project with nothing in any stage. */
 export const EMPTY_SDD: SddList = { project: HANDLE, in_work: [], specs: [], ideas: [], proposals: [], skipped_proposals: [], outside: [] }
 
-/** `conport sdd list --taken --json`: the root tasks in progress, the epic and the ideas of SDD_LIST. */
+/** `conport orca taken --json`: no live launch, and the root tasks in progress, the epic and the ideas of SDD_LIST. */
 export const TAKEN: TakenList = {
   project: HANDLE,
   taken: [
     { id: 7, kind: 'epic', updated_at: '2026-11-16T09:12:00Z' },
     { id: 43, kind: 'bug', updated_at: '2026-11-16T10:00:00Z' },
     { id: 46, kind: 'task', updated_at: '2026-11-15T18:30:00Z' }
-  ]
+  ],
+  launches: []
 }
 
 export const AGENTS: { agents: AgentKind[] } = {
@@ -197,48 +151,6 @@ export const session = (extra: Partial<EpicSession> = {}): EpicSession => ({
   terminal: null,
   ...extra
 })
-
-/** Epic 12, ready to start: its working copy was made outside Orca. */
-export const EPIC_12_LIST: EpicList = {
-  project: HANDLE,
-  epics: [
-    {
-      id: 12,
-      title: 'Sync over the air',
-      status: 'TODO',
-      progress: { open: 2, total: 2 },
-      milestone: null,
-      runnable: true,
-      reason: null,
-      ready: false
-    }
-  ]
-}
-
-/** The working copy of epic 12 that Herdr made in its own folder, outside the repository. */
-export const HERDR_COPY = '/work/.herdr/worktrees/repo/epic-12'
-
-/**
- * `orca worktree list --json` of a repository at `root` with the copy of epic 12 that Herdr made:
- * Orca lists every working copy git knows, its own or not, in the shape of its real answer.
- */
-export function herdrWorktreeList(root: string): unknown {
-  const row = (path: string, branch: string, isMainWorktree: boolean, head: string) => ({
-    id: `repo-focus::${path}`,
-    repoId: 'repo-focus',
-    path,
-    head,
-    branch,
-    isBare: false,
-    isMainWorktree,
-    git: { path, head, branch, isBare: false, isMainWorktree }
-  })
-  const worktrees = [
-    row(root, 'refs/heads/main', true, '5f1c0b7e9a2d4c6b8e0f1a3c5d7e9b1a2c4d6e8f'),
-    row(HERDR_COPY, 'refs/heads/epic-12', false, '9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b')
-  ]
-  return { ok: true, result: { worktrees, totalCount: worktrees.length, truncated: false } }
-}
 
 /** The working copy of epic 7 is there and no agent is in it. */
 export const SESSION_COPY: EpicSession = session({ worktree: '/work/shop/.claude/worktrees/shop/epic-7' })

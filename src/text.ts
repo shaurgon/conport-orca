@@ -1,5 +1,5 @@
 // What the panel says. Shared by the worker and the panel: no Node imports.
-import { FIXER_TYPE } from './cli'
+import { FIXER_TYPE, type StartOf } from './cli'
 import type { Assignee, EpicTask, EpicTaskStatus, HandMode, IdeaRow, InWorkRow, Milestone, Roles, RowRef } from './protocol'
 
 /** The word for `n` things: `one` for exactly 1, `many` for any other number. */
@@ -309,7 +309,7 @@ const REFRESH = 'Press Refresh.'
 
 /**
  * The refusals about an epic, a task or an agent that the worker says in its own words: whether it
- * found the reason itself or `conport prompt` refused with the same code.
+ * found the reason itself or `conport orca` refused with the same code.
  */
 export const REFUSED = {
   epicNotFound: (epic: number): FailureText => ({ what: `Epic ${epic} is not in the project`, action: REFRESH }),
@@ -327,6 +327,10 @@ export const REFUSED = {
     what: { do: `Task ${task} is already in progress`, review: `Task ${task} is not waiting for review`, fix: `Task ${task} is not waiting for fixes` }[mode],
     action: REFRESH
   }),
+  agentNotFound: (noun: 'agent' | 'harness', agent: string): FailureText =>
+    noun === 'agent'
+      ? { what: `Agent “${agent}” not found`, action: AGENT_MISSING_ACTION }
+      : { what: `Harness “${agent}” not found on this machine`, action: HARNESS_MISSING_ACTION },
   notAnIdea: (task: number): FailureText => ({ what: `Task ${task} is not an idea: it is an epic or a task of an epic`, action: REFRESH }),
   ideaTaken: (task: number): FailureText => ({ what: `Task ${task} is past brainstorming: it is in review, blocked or closed`, action: REFRESH }),
   ideaNotFound: (task: number): FailureText => ({ what: `Task ${task} is not in the project`, action: REFRESH }),
@@ -355,12 +359,83 @@ export const REFUSED = {
 /** A spec named by its document, or by the epic that has it. */
 export type SpecTarget = { doc: number } | { epic: number }
 
-/** What the worker asked `conport prompt` for: the request a refusal of it answers. */
-export type PromptSubject =
-  | { command: 'epic'; epic: number; harness: string }
-  | { command: 'task'; task: number; mode: HandMode }
-  | { command: 'idea'; task: number }
-  | { command: 'spec'; target: SpecTarget }
+/** What the worker asked `conport orca` to start: the request a refusal of it answers. */
+export type StartSubject = StartOf
+
+/** What the panel calls what it started, at the head of a refusal. */
+function startName(of: StartSubject): string {
+  switch (of.command) {
+    case 'epic':
+      return `Epic ${of.epic}`
+    case 'proposal':
+      return `The idea of proposal doc-${of.doc}`
+    case 'spec':
+      return 'doc' in of.target ? `Spec doc-${of.target.doc}` : `The spec of epic ${of.target.epic}`
+    default:
+      return `Task ${of.task}`
+  }
+}
+
+/**
+ * The refusals of a row that is taken, or whose earlier start was cut short: the person may start
+ * one more agent all the same, and the panel offers it beside the refusal.
+ */
+export const AGAIN_REFUSALS: ReadonlySet<string> = new Set(['already_started', 'start_unfinished', 'taken_elsewhere'])
+
+/**
+ * Those of them a yes to Take over has answered already: nobody is known to work here. An agent that
+ * is open on this machine is shown instead, for the question did not name it.
+ */
+export const TAKE_OVER_AGREED: ReadonlySet<string> = new Set(['start_unfinished', 'taken_elsewhere'])
+
+/**
+ * A refusal of `conport orca` in the panel's words: the CLI words it for a terminal. `of` is what
+ * was started, when it was a start. Undefined for a code the panel words by `refusalText`.
+ */
+export function launchRefusal(error: { code: string; message: string; action: string }, of?: StartSubject): FailureText | undefined {
+  if (of !== undefined) {
+    const said = of.command === 'proposal' ? proposalFailure(error, of.doc) : promptRefusal(error.code, of)
+    if (said) return said
+    const name = startName(of)
+    switch (error.code) {
+      case 'already_started':
+        return { what: `${name} is already started: its agent is open in a terminal on this machine`, action: 'Go on in its terminal, or start one more agent.' }
+      case 'start_unfinished':
+        return {
+          what: `${name} may have an agent already: an earlier start was cut short`,
+          action: 'Look for the agent among the terminals of the repository in Orca; when there is none, start again.'
+        }
+      case 'no_answer':
+      case 'start_unanswered':
+        return {
+          what: `${name} has not answered yet: its agent may be open already, or open soon`,
+          action: 'Look for the agent among the terminals of the repository in Orca, then press Refresh.'
+        }
+      case 'taken_elsewhere':
+        return { what: `${name} is in progress in ConPort, and no terminal on this machine has it`, action: 'Start again only when nobody works on it.' }
+      case 'agent_not_found':
+        return of.command === 'epic' ? REFUSED.agentNotFound('harness', of.harness) : { what: 'The agent was not found', action: AGENT_MISSING_ACTION }
+    }
+  }
+  switch (error.code) {
+    case 'root_not_open':
+      return { what: 'The repository is not in Orca', action: 'Add the repository to Orca.' }
+    case 'root_detached':
+      return { what: "The repository's main working copy is not on a branch, so the epic has no base", action: 'Check out a branch in the main working copy.' }
+    case 'epic_branch_taken':
+      return { what: 'The branch of the epic is there, but it has no working copy', action: 'Open the branch as a workspace in Orca.' }
+    case 'workspaces_truncated':
+      return { what: "The repository's working copies did not fit in Orca's answer", action: 'Delete the working copies you do not need in Orca and try again.' }
+    case 'terminals_truncated':
+      return { what: "The workspace's terminals did not fit in Orca's answer", action: 'Close the terminals you do not need in this Orca workspace and press Refresh.' }
+    case 'git_failed':
+      return { what: error.message, action: 'Check the repository with git status in its root and try again.' }
+    case 'bad_output':
+      return { what: error.message, action: 'Check that Orca is running and up to date, then try again.' }
+    default:
+      return undefined
+  }
+}
 
 /** A write may already have succeeded. Refresh and retry is unsafe for these refusals. */
 const PROPOSAL_WRITES = new Map<string, FailureText>([
@@ -403,11 +478,11 @@ export function proposalFailure(error: { code: string; message: string; action: 
 }
 
 /**
- * A refusal of `conport prompt` in the words the worker says it in when it finds the reason
- * itself; undefined for a code the panel words by `refusalText`. The CLI words it in English for
+ * A refusal of the text of an agent, as `conport prompt` checks it, in the words the worker says it
+ * in when it finds the reason itself; undefined for a code the panel words by `refusalText`. The CLI words it in English for
  * a terminal: the panel tells the person in its own words.
  */
-export function promptRefusal(code: string, subject: PromptSubject): FailureText | undefined {
+export function promptRefusal(code: string, subject: Exclude<StartSubject, { command: 'proposal' }>): FailureText | undefined {
   if (subject.command === 'idea') return ideaRefusal(code, subject.task)
   if (subject.command === 'spec') return specRefusal(code, subject.target)
   const epic = subject.command === 'task' ? undefined : subject.epic
@@ -488,6 +563,10 @@ const FAILURES: Record<string, FailureText> = {
     action: "Install Claude Code or make claude visible on the Orca app's PATH, and try again."
   },
   command_removed: { what: 'The plugin called a command the CLI no longer has', action: 'Update the plugin.' },
+  orca_not_found: {
+    what: 'Could not start orca',
+    action: "Make orca visible on the Orca app's PATH, not only the terminal's; then restart Orca."
+  },
   runtime_unavailable: ORCA_AWAY,
   runtime_timeout: ORCA_AWAY,
   unexpected_answer: { what: 'Orca answered in a way the plugin does not expect', action: 'Update Orca and try again.' },
@@ -549,6 +628,11 @@ export const OWN_REFUSALS: ReadonlySet<string> = new Set([
   'reason_missing',
   'git_failed',
   'bad_output',
+  'already_started',
+  'start_unfinished',
+  'taken_elsewhere',
+  'no_answer',
+  'start_unanswered',
   'worker'
 ])
 

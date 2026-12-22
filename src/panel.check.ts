@@ -15,7 +15,7 @@ import {
   TAKEN,
   untyped
 } from '../test/fixtures'
-import type { Assignee, EpicSession, IdeaRow, OrcaProject, Result, RowTarget, SddList } from './protocol'
+import type { Assignee, EpicSession, IdeaRow, OrcaProject, Result, RowRef, RowSession, SddList } from './protocol'
 
 const ok = <T>(data: T): Result<T> => ({ ok: true, data })
 const ROOT = '/work/shop'
@@ -74,10 +74,13 @@ function scenario(list: SddList, { epic = null, state = session(), noSubagents =
       'sdd.taken': () => ok(TAKEN),
       'agents.get': () => ok({ agents: [...AGENTS.agents, CURSOR], launcher: 'claude' }),
       'project.page': () => ok({ url: `https://me.conport.app/t/pers/p/${HANDLE}` }),
-      'row.session': ({ row }: RowTarget) => {
-        const name = row.kind === 'spec' ? `spec:${row.doc}` : `${row.kind}:${row.id}`
-        return ok({ terminal: terminals.includes(name) ? `term-${name}` : null })
-      },
+      'rows.sessions': ({ rows }: { rows: RowRef[] }) =>
+        ok(
+          rows.map((row): RowSession => {
+            const name = row.kind === 'spec' ? `spec:${row.doc}` : `${row.kind}:${row.id}`
+            return { terminal: terminals.includes(name) ? `term-${name}` : null, mode: null }
+          })
+        ),
       'epic.session': () => ok(state),
       'epic.tasks': () => ok(EPIC_TASKS),
       'subagents.get': ({ harness }: { harness: string }) =>
@@ -92,7 +95,7 @@ export default defineCheck({
   // The four sections, Outside SDD folded; the epic and the idea another session took.
   'sections': scenario(SDD_LIST),
   'outside-open': scenario(SDD_LIST, { plugin: { sections: { outside: false, specs: true } } }),
-  // A taken idea whose terminal this host opened shows it; the taken epic offers Take over.
+  // A taken idea whose terminal is open on this machine shows it; the taken epic offers Take over.
   'taken': scenario(SDD_LIST, { terminals: ['idea:43', 'spec:30'] }),
   'brainstorm': scenario(SDD_LIST, { plugin: { sheet: { root: ROOT, sheet: { kind: 'idea', idea: idea(41) } } } }),
   'plan-build': scenario(SDD_LIST, { plugin: { sheet: { root: ROOT, sheet: { kind: 'spec', spec: specDoc } } } }),

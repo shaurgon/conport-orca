@@ -1,8 +1,7 @@
-// What the plugin keeps of the CLI: the subagent types, the agent kinds, the command line of an
-// agent, and the arguments of `conport prompt` the worker runs. The texts themselves are the CLI's.
+// What the plugin keeps of the CLI: the subagent types, the agent kinds and the arguments of the
+// commands the worker runs. The texts of the agents and their terminals are the CLI's.
 // The assert of orca/testing is Node's, but its typings leave doesNotMatch out.
 import { doesNotMatch } from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { assert, test } from 'orca/testing'
 import { HANDLE } from '../test/fixtures'
@@ -14,16 +13,15 @@ import {
   FIXER_TYPE,
   ROLE_TYPE_FORM,
   TASK_AGENTS,
-  commandLine,
-  epicPromptArgs,
-  ideaPromptArgs,
-  proposalAcceptArgs,
+  orcaSessionArgs,
+  orcaShowArgs,
+  orcaStartArgs,
+  orcaTakenArgs,
   proposalDeclineArgs,
-  sddListArgs,
-  sddTakenArgs,
-  specPromptArgs,
-  taskPromptArgs
+  rowArg,
+  sddListArgs
 } from './cli'
+import type { StartOf } from './cli'
 import type { HandMode, Roles } from './protocol'
 
 /** A document as the CLI names it, `doc-<N>`, made from its number. */
@@ -68,117 +66,78 @@ test('only the agents that take their task as an argument can be handed one', ()
   assert.equal('PREPARE_AGENTS' in cli, false)
 })
 
-test('the texts of the tasks are no longer built by the plugin', () => {
-  // The CLI prints them: `conport prompt epic|idea|spec|task`.
-  for (const name of ['epicTask', 'epicWorkflowTask', 'prepareTask', 'handTask', 'QUOTES']) {
+test('the texts of the tasks and the command lines of the agents are not built by the plugin', () => {
+  for (const name of ['epicTask', 'prepareTask', 'handTask', 'commandLine', 'ideaPromptArgs', 'epicPromptArgs']) {
     assert.equal(name in cli, false, name)
   }
 })
 
-test('the epic by the SDD skill in Claude Code: the working copy, the base and the four types', () => {
-  const args = epicPromptArgs({ epic: 7, project: HANDLE, harness: 'claude', worktree: '/work/app-epic-7', base: 'main', roles: OTHER_ROLES })
-  assert.deepEqual(args, [
-    'prompt', 'epic', '7', '-p', HANDLE, '--harness', 'claude', '--worktree', '/work/app-epic-7', '--base', 'main',
-    '--implementer', 'sdd-implementer', '--reviewer', 'team:strict-reviewer', '--gap-hunter', 'gap.hunter', '--final-reviewer', 'final_reviewer-2',
-    '--json'
-  ])
-})
+const AT = { project: HANDLE, root: '/work/app' }
+const PLACE = ['-p', HANDLE, '--root', '/work/app', '--json']
 
-test('the epic by the SDD skill in another harness names no type: the roles go by the texts of the CLI', () => {
-  // Types Claude Code would refuse are never read for another harness.
-  const odd = { ...OTHER_ROLES, reviewer: 'my reviewer' }
-  for (const harness of ['codex', 'cursor']) {
-    const args = epicPromptArgs({ epic: 12, project: HANDLE, harness, worktree: '/x/y/epic-12', base: 'trunk', roles: odd })
-    assert.deepEqual(args, [
-      'prompt', 'epic', '12', '-p', HANDLE, '--harness', harness, '--worktree', '/x/y/epic-12', '--base', 'trunk', '--json'
-    ])
-  }
-})
-
-test('the epic names no way: the SDD skill is the only one', () => {
-  for (const harness of ['claude', 'codex', 'cursor']) {
-    const args = epicPromptArgs({ epic: 7, project: HANDLE, harness, worktree: '/work/app-epic-7', base: 'main', roles: DEFAULT_ROLES })
-    assert.equal(args.includes('--way'), false, harness)
-    assert.equal(args.includes('--root'), false, harness)
-  }
-})
-
-test('nothing of the preparation of an epic is left: no prompt prepare, no document an epic lacks', () => {
-  for (const name of ['preparePromptArgs', 'missingDocument']) assert.equal(name in cli, false, name)
-})
-
-test('a task is asked for the panel of Orca, in its mode, for its agent and root', () => {
+test('each start names its row, its agent and the repository, and brings the terminal forward', () => {
+  const start = (of: StartOf, agent = 'codex') => orcaStartArgs({ ...AT, of, agent })
+  assert.deepEqual(start({ command: 'idea', task: 41 }), ['orca', 'idea', '41', '--agent', 'codex', '--focus', ...PLACE])
+  assert.deepEqual(start({ command: 'proposal', doc: 301 }), ['orca', 'proposal', doc(301), '--agent', 'codex', '--focus', ...PLACE])
+  assert.deepEqual(start({ command: 'spec', target: { doc: 30 } }), ['orca', 'spec', doc(30), '--agent', 'codex', '--focus', ...PLACE])
+  assert.deepEqual(start({ command: 'spec', target: { epic: 9 } }), ['orca', 'spec', 'task-9', '--agent', 'codex', '--focus', ...PLACE])
   for (const mode of ['do', 'review', 'fix'] as HandMode[]) {
-    assert.deepEqual(taskPromptArgs({ task: 41, project: HANDLE, mode, agent: 'codex', root: '/work/app' }), [
-      'prompt', 'task', '41', '-p', HANDLE, '--host', 'orca', '--mode', mode, '--agent', 'codex', '--root', '/work/app', '--json'
+    assert.deepEqual(start({ command: 'task', task: 41, mode }), ['orca', 'task', '41', '--mode', mode, '--agent', 'codex', '--focus', ...PLACE])
+  }
+  assert.deepEqual(start({ command: 'epic', epic: 7, harness: 'claude', roles: OTHER_ROLES }, 'claude'), [
+    'orca', 'epic', '7',
+    '--implementer', 'sdd-implementer', '--reviewer', 'team:strict-reviewer', '--gap-hunter', 'gap.hunter', '--final-reviewer', 'final_reviewer-2',
+    '--agent', 'claude', '--focus', ...PLACE
+  ])
+})
+
+test('an epic in another harness names no type: the roles go by the texts of the CLI', () => {
+  // Types Claude Code would refuse are never read for another harness.
+  const roles = { ...OTHER_ROLES, reviewer: 'my reviewer' }
+  for (const harness of ['codex', 'cursor']) {
+    assert.deepEqual(orcaStartArgs({ ...AT, of: { command: 'epic', epic: 12, harness, roles }, agent: harness }), [
+      'orca', 'epic', '12', '--agent', harness, '--focus', ...PLACE
     ])
   }
 })
 
-test('the stages of the project are read by conport sdd list, the taken rows by its light read', () => {
+test("the person's word and what Orca knows of the agent are flags, absent when not said", () => {
+  const start = (extra: object) => orcaStartArgs({ ...AT, of: { command: 'idea', task: 41 }, agent: 'claude', ...extra })
+  assert.deepEqual(start({ agentFound: true, takeOver: true, again: true }).slice(3, -5), ['--agent', 'claude', '--agent-found', '--take-over', '--again', '--focus'])
+  assert.deepEqual(start({ agentFound: false, takeOver: false, again: false }), start({}))
+})
+
+test('a row is named with what it goes on from, so ConPort is not asked for it', () => {
+  assert.equal(rowArg({ kind: 'idea', id: 41 }), 'task-41/')
+  assert.equal(rowArg({ kind: 'task', id: 51 }), 'task-51/')
+  assert.equal(rowArg({ kind: 'spec', doc: 30, idea: null }), `${doc(30)}/`)
+  assert.equal(rowArg({ kind: 'spec', doc: 30, idea: 6 }), `${doc(30)}/task-6`)
+  assert.equal(rowArg({ kind: 'epic', id: 15, spec: null, idea: null }), 'epic-15/')
+  assert.equal(rowArg({ kind: 'epic', id: 15, spec: 20, idea: 5 }), `epic-15/${doc(20)}/task-5`)
+})
+
+test('the reads name the project and the repository, with the terminals an earlier release remembered', () => {
+  const earlier = ['task-41=term-1', 'epic-7=term-2']
+  const old = ['--earlier', 'task-41=term-1', '--earlier', 'epic-7=term-2']
+  const place = ['-p', HANDLE, '--root', '/work/app', ...old, '--json']
   assert.deepEqual(sddListArgs(HANDLE), ['sdd', 'list', '-p', HANDLE, '--json'])
-  assert.deepEqual(sddTakenArgs(HANDLE), ['sdd', 'list', '--taken', '-p', HANDLE, '--json'])
+  assert.deepEqual(orcaTakenArgs(AT), ['orca', 'taken', ...PLACE])
+  assert.deepEqual(orcaSessionArgs({ ...AT, earlier, rows: [{ kind: 'idea', id: 41 }, { kind: 'task', id: 51 }] }), ['orca', 'session', 'task-41/', 'task-51/', ...place])
+  assert.deepEqual(orcaShowArgs({ ...AT, earlier, row: { kind: 'idea', id: 41 } }), ['orca', 'show', 'task-41/', ...place])
 })
 
-test('an idea is asked for the panel of Orca, for its agent and the root of its small fix', () => {
-  assert.deepEqual(ideaPromptArgs({ task: 41, project: HANDLE, agent: 'codex', root: '/work/app' }), [
-    'prompt', 'idea', '41', '-p', HANDLE, '--host', 'orca', '--agent', 'codex', '--root', '/work/app', '--json'
-  ])
-})
-
-test('a spec is asked by its document or by its epic, with the root and the base of the epic branch', () => {
-  assert.deepEqual(specPromptArgs({ target: { doc: 30 }, project: HANDLE, agent: 'claude', root: '/work/app', base: 'develop' }), [
-    'prompt', 'spec', doc(30), '-p', HANDLE, '--host', 'orca', '--agent', 'claude', '--root', '/work/app', '--base', 'develop', '--json'
-  ])
-  assert.deepEqual(specPromptArgs({ target: { epic: 9 }, project: HANDLE, agent: 'cursor', root: '/work/app', base: 'main' }), [
-    'prompt', 'spec', 'task-9', '-p', HANDLE, '--host', 'orca', '--agent', 'cursor', '--root', '/work/app', '--base', 'main', '--json'
-  ])
-})
-
-test('takeOver adds --take-over to each prompt', () => {
-  const at = { project: HANDLE, agent: 'claude', root: '/work/app' }
-  const built = (takeOver?: boolean): string[][] => [
-    epicPromptArgs({ epic: 7, project: HANDLE, harness: 'claude', worktree: '/work/app-epic-7', base: 'main', roles: DEFAULT_ROLES, takeOver }),
-    ideaPromptArgs({ ...at, task: 41, takeOver }),
-    specPromptArgs({ ...at, target: { epic: 9 }, base: 'main', takeOver }),
-    taskPromptArgs({ ...at, task: 41, mode: 'do', takeOver })
-  ]
-  // The person's yes reaches the CLI as the one flag, right before --json, which stays last.
-  for (const args of built(true)) {
-    assert.deepEqual(args.slice(-2), ['--take-over', '--json'], args.join(' '))
-    assert.equal(args.filter((a) => a === '--take-over').length, 1, args.join(' '))
-  }
-  // Without the yes, no flag: an own row starts as it did.
-  for (const args of [...built(false), ...built()]) assert.equal(args.includes('--take-over'), false, args.join(' '))
-})
-
-test('a proposal is accepted and declined by its document', () => {
-  assert.deepEqual(proposalAcceptArgs({ doc: 301, project: HANDLE }), ['proposal', 'accept', doc(301), '-p', HANDLE, '--json'])
+test('a proposal is declined by its document', () => {
   assert.deepEqual(proposalDeclineArgs({ doc: 301, project: HANDLE, reason: 'Out of scope for this year' }), [
     'proposal', 'decline', doc(301), '-p', HANDLE, '--reason', 'Out of scope for this year', '--json'
   ])
 })
 
 test('a value the shell would read is one argument of the command: the CLI is run without a shell', () => {
-  // A project, a path and a base as a person may name them reach the CLI word for word.
-  const project = `it's "q" $HOME \`x\``
-  const root = "/work/my app's"
-  const base = "it's-$(x)-`y`;z"
-  const epic = epicPromptArgs({ epic: 7, project, harness: 'claude', worktree: root, base, roles: DEFAULT_ROLES })
-  assert.equal(epic[epic.indexOf('-p') + 1], project)
-  assert.equal(epic[epic.indexOf('--worktree') + 1], root)
-  assert.equal(epic[epic.indexOf('--base') + 1], base)
-  const task = taskPromptArgs({ task: 41, project, mode: 'do', agent: 'claude', root })
-  assert.equal(task[task.indexOf('--root') + 1], root)
-  const spec = specPromptArgs({ target: { doc: 30 }, project, agent: 'claude', root, base })
-  assert.equal(spec[spec.indexOf('--base') + 1], base)
+  // A path and a reason as a person may name them reach the CLI word for word.
+  const root = "/work/my app's $(x)"
+  const start = orcaStartArgs({ project: HANDLE, root, of: { command: 'idea', task: 41 }, agent: 'claude' })
+  assert.equal(start[start.indexOf('--root') + 1], root)
   const reason = `it's "not" $now \`x\``
-  const decline = proposalDeclineArgs({ doc: 301, project, reason })
+  const decline = proposalDeclineArgs({ doc: 301, project: HANDLE, reason })
   assert.equal(decline[decline.indexOf('--reason') + 1], reason)
-})
-
-test('the task of an agent survives the shell as one argument', () => {
-  const task = `Execute epic 7 of the ConPort project it's "q" $HOME \`x\`.\n\nSteps\n1. Pull the plan: \`npx -y conport@${CLI_VERSION} plan pull 7\`.`
-  const line = commandLine(['/bin/sh', '-c', 'printf %s "$1"', 'sh', task])
-  assert.equal(execFileSync('/bin/sh', ['-c', line], { encoding: 'utf8' }), task)
 })

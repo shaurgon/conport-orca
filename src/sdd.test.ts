@@ -3,14 +3,14 @@
 import { assert, test } from 'orca/testing'
 import { HANDLE, SDD_LIST, TAKEN } from '../test/fixtures'
 import type { Assignee, IdeaRow, InWorkRow, SddList, SpecRow, TakenList } from './protocol'
-import { ACTION, FULL_READ_MS, ideaRows, leadOf, ledByOther, needsFullRead, POLL_TAKEN_MS, rowActions, takenRows } from './sdd'
+import { ACTION, FULL_READ_MS, holdsRow, ideaRows, launchesKey, leadOf, ledByOther, needsFullRead, POLL_TAKEN_MS, rowActions, takenRows } from './sdd'
 import { personName, SECTIONS, skippedLine, TAKE_OVER_CONFIRM, takeOverQuestion, updatedLine, withAssignee } from './text'
 
 /** A fresh copy of the list, to change in one test. */
 const list = (): SddList => JSON.parse(JSON.stringify(SDD_LIST)) as SddList
 
 /** The light read naming `ids` in progress. */
-const taken = (...ids: number[]): TakenList => ({ project: HANDLE, taken: ids.map((id) => ({ id, kind: 'task', updated_at: '2026-11-16T09:00:00Z' })) })
+const taken = (...ids: number[]): TakenList => ({ project: HANDLE, taken: ids.map((id) => ({ id, kind: 'task', updated_at: '2026-11-16T09:00:00Z' })), launches: [] })
 
 const idea = (extra: Partial<IdeaRow> = {}): IdeaRow => ({
   id: 60,
@@ -119,10 +119,11 @@ test('needsFullRead: a taken unlisted idea asks for no full read', () => {
 test('an idea back from review shows Fix, not In progress', () => {
   const back = SDD_LIST.ideas.find((row) => row.id === 46) as IdeaRow
   assert.equal(back.changes_requested, true)
-  // The light read names it in progress: it is not taken, and offers Fix whoever holds a terminal.
+  // The light read names it in progress: it is not taken, and offers Fix.
   assert.equal(takenRows(SDD_LIST, TAKEN).has(46), false)
   assert.deepEqual(rowActions({ kind: 'idea', idea: back }, false, false), [ACTION.fix])
-  assert.deepEqual(rowActions({ kind: 'idea', idea: back }, false, true), [ACTION.fix])
+  // An agent at the fixes in a terminal of this host is shown instead.
+  assert.deepEqual(rowActions({ kind: 'idea', idea: back }, false, true), [ACTION.showTerminal])
   // A task of an epic outside SDD back from review the same.
   assert.deepEqual(rowActions({ kind: 'task', task: back }, false, false), [ACTION.fix])
 })
@@ -144,6 +145,10 @@ test('row actions follow the table of the panel', () => {
   assert.deepEqual(rowActions(row({ status: 'IN_PROGRESS' }), true, false), ['Take over'])
   // Started from this host and not yet taken: its terminal, not a second Brainstorm.
   assert.deepEqual(rowActions(row({}), false, true), ['Show terminal'])
+  // In progress and let go by the light read, with its terminal here: it is shown.
+  assert.deepEqual(rowActions(row({ status: 'IN_PROGRESS' }), false, true), ['Show terminal'])
+  assert.deepEqual(rowActions(row({ status: 'REVIEW' }), false, true), ['Show terminal'])
+  assert.deepEqual(rowActions(row({ status: 'BLOCKED' }), false, true), [])
   // Blocked: nothing; in review: Review; in progress with no terminal here and not taken: nothing.
   assert.deepEqual(rowActions(row({ status: 'BLOCKED' }), false, false), [])
   assert.deepEqual(rowActions(row({ status: 'REVIEW' }), false, false), ['Review'])
@@ -166,6 +171,10 @@ test('row actions follow the table of the panel', () => {
   assert.deepEqual(rowActions({ kind: 'task', task: idea() }, false, false), ['Hand to agent'])
   assert.deepEqual(rowActions({ kind: 'task', task: idea({ status: 'REVIEW' }) }, false, false), ['Review'])
   assert.deepEqual(rowActions({ kind: 'task', task: idea({ status: 'IN_PROGRESS' }) }, false, false), [])
+  // Each with its terminal on this host: Show terminal.
+  for (const status of ['TODO', 'REVIEW', 'IN_PROGRESS'] as const) {
+    assert.deepEqual(rowActions({ kind: 'task', task: idea({ status }) }, false, true), ['Show terminal'], status)
+  }
   // No row offers what the panel no longer has.
   const all = [
     rowActions(row({}), false, false),
@@ -195,7 +204,8 @@ test('who leads a root row: the light read when it names the row with an assigne
   const bob: Assignee = { handle: 'usbob2345b', email: null, former_member: false }
   const read = (assignee?: Assignee | null): TakenList => ({
     project: HANDLE,
-    taken: [{ id: 43, kind: 'task', updated_at: '2026-11-16T09:00:00Z', ...(assignee === undefined ? {} : { assignee }) }]
+    taken: [{ id: 43, kind: 'task', updated_at: '2026-11-16T09:00:00Z', ...(assignee === undefined ? {} : { assignee }) }],
+    launches: []
   })
   assert.deepEqual(leadOf(43, row, read(bob)), bob)
   assert.equal(leadOf(43, row, read(null)), null)
@@ -226,4 +236,33 @@ test('updatedLine today and on another day', () => {
   // No time to tell: the stage alone.
   assert.equal(updatedLine('', now), 'In progress')
   assert.equal(updatedLine('not a time', now), 'In progress')
+})
+
+test('an agent holds a task only at its own stage; what nothing tells was opened for the work', () => {
+  const stages: Array<[string, Partial<IdeaRow>]> = [
+    ['work', {}],
+    ['work', { status: 'IN_PROGRESS' }],
+    ['review', { status: 'REVIEW' }],
+    ['fix', { status: 'IN_PROGRESS', changes_requested: true }]
+  ]
+  const modes = [['work', 'do'], ['work', 'idea'], ['work', null], ['review', 'review'], ['fix', 'fix']] as const
+  for (const [stage, extra] of stages) {
+    for (const [held, mode] of modes) {
+      for (const row of [{ kind: 'idea' as const, idea: idea(extra) }, { kind: 'task' as const, task: idea(extra) }]) {
+        assert.equal(holdsRow(row, { terminal: 'term-1', mode }), stage === held, `${stage} ${mode}`)
+        assert.equal(holdsRow(row, { terminal: null, mode }), false)
+      }
+    }
+  }
+  // An epic and a spec have one stage: the session of the plan or of the idea is theirs.
+  const epic = SDD_LIST.in_work[1] as InWorkRow
+  for (const mode of ['epic', 'spec', 'idea', null] as const) assert.equal(holdsRow({ kind: 'epic', epic }, { terminal: 'term-1', mode }), true)
+})
+
+test('the live launches are the same until one comes, goes, or is another', () => {
+  const launch = { row: 'task-41', mode: 'do' as const, agent: 'codex', terminal: 'term-1' }
+  const key = (...launches: TakenList['launches']) => launchesKey({ ...TAKEN, launches })
+  assert.equal(key(launch), key({ ...launch }))
+  assert.equal(key(), '[]')
+  for (const other of [{ terminal: 'term-2' }, { mode: 'review' as const }, { row: 'task-42' }]) assert.notEqual(key(launch), key({ ...launch, ...other }))
 })

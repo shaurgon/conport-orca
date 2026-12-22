@@ -61,30 +61,6 @@ export interface Milestone {
   open_epics: number
 }
 
-/** `conport epic list --json` */
-export interface EpicList {
-  /** The handle of the project. */
-  project: string
-  epics: Array<{
-    id: number
-    title: string
-    /** The status of the epic in ConPort. */
-    status: string
-    /** The tasks of the epic in ConPort: those not closed, of all. */
-    progress: { open: number; total: number }
-    milestone: Milestone | null
-    runnable: boolean
-    reason: string | null
-    /**
-     * Every task closed, and the core's newest readiness entry of the epic says it is ready to
-     * merge, written after the last change of its tasks.
-     */
-    ready: boolean
-  }>
-}
-
-export type EpicSummary = EpicList['epics'][number]
-
 /** The status of a root task of ConPort that a row of `conport sdd list` shows. */
 export type OpenStatus = 'TODO' | 'IN_PROGRESS' | 'REVIEW' | 'BLOCKED'
 
@@ -196,11 +172,30 @@ export interface SddList {
   me?: string | null
 }
 
-/** `conport sdd list --taken --json`: the root tasks in progress, read without documents or links. */
+/** What an agent was started for, as a launch of `conport orca` records it. */
+export type LaunchMode = 'idea' | 'spec' | 'epic' | HandMode
+
+/** An agent started on this machine whose terminal is live, from this panel or from a terminal. */
+export interface Launch {
+  /** `task-N`, `doc-N`, `plan-N` (the plan of epic N) or `epic-N`. */
+  row: string
+  mode: LaunchMode
+  agent: string
+  terminal: string
+}
+
+/** `conport orca taken --json`: the root tasks in progress, read without documents or links, and the live launches of this machine. */
 export interface TakenList {
   /** The handle of the project. */
   project: string
   taken: Array<{ id: number; kind: 'task' | 'bug' | 'epic'; updated_at: string } & Led>
+  launches: Launch[]
+}
+
+/** The live terminal of a row, with what its agent was started for; `mode` null when nothing tells. */
+export interface RowSession {
+  terminal: string | null
+  mode: LaunchMode | null
 }
 
 /**
@@ -225,11 +220,14 @@ export interface RowTarget {
 }
 
 /**
- * A start the person said yes to on a row another person leads: the agent is told it may take the
- * task over (`conport prompt … --take-over`). Absent on any other start.
+ * What the person said yes to, passed to the start of the CLI. `takeOver`: another person leads
+ * the row, and the agent is told it may take the task over (`--take-over`). `again`: the row is
+ * taken, or an earlier start of it was cut short, and one more agent is started (`--again`).
+ * Both absent on a plain start, which the CLI refuses then.
  */
-export interface TakeOver {
+export interface StartWord {
   takeOver?: boolean
+  again?: boolean
 }
 
 /** What an agent is handed a task for: to do it, to review the work done, or to fix what the review found. */
@@ -255,8 +253,8 @@ export interface Roles {
 export interface EpicRef {
   /**
    * The project: its handle, or the name the person wrote where the CLI resolves it. The
-   * requests that read what a start remembered — `epic.session`, and `row.session` and
-   * `terminal.show` by `RowTarget` — take the handle only (`project` of `SddList`) and refuse
+   * requests about what was started — `epic.start`, `epic.session`, `rows.sessions` and
+   * `terminal.show` — take the handle only (`project` of `SddList`) and refuse
    * anything else with `project_not_handle`.
    */
   project: string
@@ -265,8 +263,9 @@ export interface EpicRef {
 }
 
 /**
- * What is chosen for an epic and whether its session is alive. The choice is what the last start
- * of the epic remembered; an epic never started answers the defaults. An epic is done one way
+ * What is chosen for an epic and whether its session is alive. Of a live session the harness and the
+ * roles are its own, whoever started it. Else the choice is what the last start of the epic from the
+ * panel remembered; an epic never started answers the defaults. An epic is done one way
  * only: by the SDD skill in the working copy of its branch `epic-<N>`.
  */
 export interface EpicSession {
@@ -315,7 +314,7 @@ declare module 'orca' {
     'project.forget': { input: { root: string }; output: Result<RepoContext> }
     /** The work of the project by the stages of SDD: `conport sdd list`. */
     'sdd.list': { input: { project: string; root: string }; output: Result<SddList> }
-    /** The root tasks in progress, the light read the panel checks its taken rows by: `conport sdd list --taken`. */
+    /** The root tasks in progress and the live launches of this machine, the light read: `conport orca taken`. */
     'sdd.taken': { input: { project: string; root: string }; output: Result<TakenList> }
     /**
      * The address of the project in the ConPort dashboard, in the team that holds it: a spec is
@@ -333,46 +332,48 @@ declare module 'orca' {
     }
     /**
      * Opens a terminal in the repository root with the chosen agent, told to work the idea through
-     * with the person. The agent and the terminal are remembered for the project and the idea.
+     * with the person. The agent is remembered for the project; the launch is recorded by the CLI.
      */
-    'idea.start': { input: { project: string; root: string; task: number; agent: string } & TakeOver; output: Result<{ terminal: string }> }
+    'idea.start': { input: { project: string; root: string; task: number; agent: string } & StartWord; output: Result<{ terminal: string }> }
     /**
      * Accepts a proposal of the team — its idea is found or made — and starts that idea as
      * `idea.start` does. A refused accept opens nothing.
      */
     'proposal.start': {
-      input: { project: string; root: string; doc: number; agent: string }
+      input: { project: string; root: string; doc: number; agent: string } & StartWord
       output: Result<{ terminal: string; task: number }>
     }
     /**
      * Opens a terminal in the repository root with the chosen agent, told to write the plan of a
      * spec — a document or the epic that has it — and build it; the branch of the main working copy
-     * is the base of the epic. The agent and the terminal are remembered for the project and the row.
+     * is the base of the epic. The agent is remembered for the project.
      */
     'spec.start': {
-      input: { project: string; root: string; target: { doc: number } | { epic: number }; agent: string } & TakeOver
+      input: { project: string; root: string; target: { doc: number } | { epic: number }; agent: string } & StartWord
       output: Result<{ terminal: string }>
     }
     /** Declines a proposal of the team with the reason the person wrote; no agent is started. */
     'proposal.decline': { input: { project: string; root: string; doc: number; reason: string }; output: Result<null> }
     /**
-     * The terminal of the live session of a row, found anew: the one this host opened for it while
-     * an agent runs in it; an epic's own session first, then the one of its spec, then of its idea.
+     * The terminals of the live sessions of the rows, in their order, found anew by
+     * `conport orca session`: the one opened for the row, whoever started it, while an agent runs
+     * in it; an epic's own first, then that of its plan, its spec, its idea. A row that cannot be
+     * told has none.
      */
-    'row.session': { input: RowTarget; output: Result<{ terminal: string | null }> }
+    'rows.sessions': { input: { project: string; root: string; rows: RowRef[] }; output: Result<RowSession[]> }
     /**
      * Starts an epic by the SDD skill with the harness chosen for it: finds or creates the working
      * copy of the branch `epic-<N>` and opens the harness there with the task of the epic. The
-     * harness and the roles are remembered for the epic, with the terminal opened.
+     * harness and the roles are remembered for the epic.
      */
     'epic.start': {
-      input: EpicRef & { harness: string; roles: Roles } & TakeOver
+      input: EpicRef & { harness: string; roles: Roles } & StartWord
       output: Result<{ terminal: string; worktree: string }>
     }
     /**
      * The harness and the roles of an epic, and whether its session is alive: orca is asked for
-     * its working copies and terminals, ConPort and git are not asked. `project` is the handle the
-     * SDD list answered with; a name is refused, since a start remembers by the handle.
+     * its working copies and terminals, ConPort is not. `project` is the handle the SDD list
+     * answered with; a name is refused, since a start remembers by the handle.
      */
     'epic.session': { input: EpicRef; output: Result<EpicSession> }
     /** Every task of an epic in ConPort, by its number, the cancelled ones last. */
@@ -381,7 +382,7 @@ declare module 'orca' {
     'subagents.get': { input: { root: string; harness: string }; output: Result<SubagentList> }
     /**
      * Brings the terminal of a row's live session to the front, found anew by the rule of
-     * `row.session`; refused when the row has none. `project` is the handle.
+     * `rows.sessions`; refused when the row has none. `project` is the handle.
      */
     'terminal.show': { input: RowTarget; output: Result<null> }
     /**
@@ -389,7 +390,7 @@ declare module 'orca' {
      * outside SDD, or to review or fix the work done on it or on an idea.
      */
     'task.hand': {
-      input: { project: string; root: string; task: number; agent: string; mode: HandMode }
+      input: { project: string; root: string; task: number; agent: string; mode: HandMode } & StartWord
       output: Result<{ terminal: string }>
     }
   }

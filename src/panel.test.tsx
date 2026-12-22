@@ -23,7 +23,7 @@ import {
 } from '../test/fixtures'
 import { fake, json, until } from '../test/fake'
 import * as panel from './panel'
-import type { Assignee, IdeaRow, InWorkRow, Milestone, OrcaProject, Result, RowTarget, SddList, TakenList } from './protocol'
+import type { Assignee, IdeaRow, InWorkRow, Milestone, OrcaProject, Result, RowRef, RowSession, SddList, TakenList } from './protocol'
 import { FULL_READ_MS, POLL_TAKEN_MS } from './sdd'
 import * as text from './text'
 import { refusalText } from './text'
@@ -58,6 +58,12 @@ const LIST: SddList = (() => {
 /** What an earlier run of the panel remembered: the epic open in the project at ROOT. */
 const at = (epic: number) => ({ plugin: { epics: { [ROOT]: epic } } })
 
+/** `rows.sessions` of a host that has the terminals `terminalOf` names, their agents started for `mode`. */
+const sessionsBy =
+  (terminalOf: (row: RowRef) => string | null, mode: RowSession['mode'] = null) =>
+  ({ rows }: { rows: RowRef[] }): Result<RowSession[]> =>
+    ok(rows.map((row) => ({ terminal: terminalOf(row), mode })))
+
 /** A worker stand-in: the given answers, the rest as a quiet project. */
 function stub(answers: Record<string, (input: never) => unknown>) {
   const calls: Array<{ name: string; input: unknown }> = []
@@ -70,10 +76,10 @@ function stub(answers: Record<string, (input: never) => unknown>) {
   const defaults: Record<string, (input: never) => unknown> = {
     'projects.list': () => ok([SHOP]),
     'sdd.list': () => ok(LIST),
-    'sdd.taken': () => ok({ project: HANDLE, taken: [{ id: 43, kind: 'bug', updated_at: '2026-11-16T10:00:00Z' }, { id: 46, kind: 'task', updated_at: '2026-11-15T18:30:00Z' }] }),
+    'sdd.taken': () => ok({ project: HANDLE, taken: [{ id: 43, kind: 'bug', updated_at: '2026-11-16T10:00:00Z' }, { id: 46, kind: 'task', updated_at: '2026-11-15T18:30:00Z' }], launches: [] }),
     'agents.get': () => ok(AGENTS),
     'project.page': () => ok({ url: `https://me.conport.app/t/pers/p/${HANDLE}` }),
-    'row.session': () => ok({ terminal: null }),
+    'rows.sessions': sessionsBy(() => null),
     'epic.session': () => ok(session()),
     'epic.tasks': () => ok(EPIC_TASKS),
     'subagents.get': (input: { harness: string }) => ok(input.harness === 'claude' ? SUBAGENTS : untyped(input.harness))
@@ -197,7 +203,7 @@ test('the stages of the focused project come from the worker over the fake cli',
   const worker = await mountWorker(f.worker, { host: f.host() })
   // The panel's requests go to the real worker, which runs the fake CLI.
   const forward = (name: string) => (input: never) => worker.request(name as never, input)
-  const names = ['projects.list', 'sdd.list', 'agents.get', 'project.page', 'row.session']
+  const names = ['projects.list', 'sdd.list', 'agents.get', 'project.page', 'rows.sessions']
   view = await mount(panel, { host: mockHost({ requests: Object.fromEntries(names.map((n) => [n, forward(n)])) as never }) })
 
   const calls = f.conportCalls()
@@ -744,7 +750,7 @@ test('the choice of one epic does not change the choice of another', async () =>
   assert.equal(view.find({ label: 'Harness' })?.props.value, 'claude')
   assert.deepEqual(typesOf(view), ['sdd-task-reviewer', ...DEFAULT_TYPES.slice(1)])
   // A choice not sent by a start is the panel's own: nothing was asked to keep it.
-  assert.deepEqual([...new Set(calls.map((c) => c.name))].sort(), ['agents.get', 'epic.session', 'epic.tasks', 'project.page', 'projects.list', 'row.session', 'sdd.list', 'subagents.get'])
+  assert.deepEqual([...new Set(calls.map((c) => c.name))].sort(), ['agents.get', 'epic.session', 'epic.tasks', 'project.page', 'projects.list', 'rows.sessions', 'sdd.list', 'subagents.get'])
 })
 
 test('a new epic takes the harness of the last start, and Claude Code without one', async () => {
@@ -1060,7 +1066,7 @@ test('a live session offers its terminal and a second start only after a yes', a
   assert.deepEqual(inputsOf(calls, 'epic.start'), [])
   await view.press({ text: 'Start again' })
   await view.press({ text: 'Yes, start' })
-  assert.deepEqual((inputsOf(calls, 'epic.start') as Array<{ epic: number }>).map(({ epic }) => epic), [7])
+  assert.deepEqual((inputsOf(calls, 'epic.start') as Array<{ epic: number; again?: true }>).map(({ epic, again }) => ({ epic, again })), [{ epic: 7, again: true }])
   assert.equal(view.find({ testId: 'confirm-again' }), null)
   // A session a start by an earlier release of the panel left in the root of the repository: no working copy.
   await view.unmount()
@@ -1218,6 +1224,7 @@ test('the worker words these refusals itself, and no other', () => {
   assert.deepEqual([...text.OWN_REFUSALS].sort(), [
     'agent_cannot_prepare',
     'agent_not_found',
+    'already_started',
     'bad_output',
     'empty_project',
     'epic_branch_taken',
@@ -1226,6 +1233,7 @@ test('the worker words these refusals itself, and no other', () => {
     'git_failed',
     'harness_invalid',
     'idea_taken',
+    'no_answer',
     'no_repository',
     'no_spec',
     'no_workspace',
@@ -1240,6 +1248,9 @@ test('the worker words these refusals itself, and no other', () => {
     'root_not_open',
     'session_gone',
     'spec_planned',
+    'start_unanswered',
+    'start_unfinished',
+    'taken_elsewhere',
     'task_moved',
     'task_not_found',
     'terminals_truncated',
@@ -1411,7 +1422,7 @@ test('a taken row says In progress · updated and offers Show terminal when this
   // This host opened the terminal of idea 43; epic 7 was taken from another client.
   const { host, calls } = stub({
     'sdd.list': () => ok(SDD_LIST),
-    'row.session': (input: RowTarget) => ok({ terminal: input.row.kind === 'idea' && input.row.id === 43 ? 'term-43' : null }),
+    'rows.sessions': sessionsBy((row) => (row.kind === 'idea' && row.id === 43 ? 'term-43' : null)),
     'terminal.show': () => ok(null)
   })
   view = await mount(panel, { host })
@@ -1428,16 +1439,19 @@ test('a taken row says In progress · updated and offers Show terminal when this
   assert.equal(view.find({ testId: 'idea:47' })?.props.description, 'Blocked')
   assert.deepEqual(buttonsOf(view, 'idea:41'), ['Brainstorm'])
   assert.deepEqual(buttonsOf(view, 'idea:42'), ['Review'])
-  // The terminals asked for: the ideas waiting or taken, the specs, every epic In work that can start.
-  const asked = (inputsOf(calls, 'row.session') as RowTarget[]).map(({ row }) => row)
-  assert.deepEqual(asked, [
+  // The terminals asked for in one request: of every idea and task outside SDD that is not blocked,
+  // the specs, every epic In work that can start.
+  assert.deepEqual((inputsOf(calls, 'rows.sessions') as Array<{ rows: RowRef[] }>).map(({ rows }) => rows), [[
     { kind: 'idea', id: 41 },
     { kind: 'idea', id: 43 },
+    { kind: 'idea', id: 46 },
+    { kind: 'idea', id: 42 },
     { kind: 'spec', doc: 30, idea: 6 },
     { kind: 'epic', id: 9, spec: 22, idea: null },
     { kind: 'epic', id: 7, spec: 18, idea: null },
-    { kind: 'epic', id: 15, spec: 20, idea: 5 }
-  ])
+    { kind: 'epic', id: 15, spec: 20, idea: 5 },
+    { kind: 'task', id: 51 }
+  ]])
   await view.press({ testId: 'show:task-43' })
   assert.deepEqual(inputsOf(calls, 'terminal.show'), [{ project: HANDLE, root: ROOT, row: { kind: 'idea', id: 43 } }])
   await view.unmount()
@@ -1450,7 +1464,7 @@ test('a taken row says In progress · updated and offers Show terminal when this
   const list = copy(SDD_LIST)
   const ofEpic = list.specs[1]
   if (ofEpic) ofEpic.status = 'IN_PROGRESS'
-  const writing = stub({ 'sdd.list': () => ok(list), 'row.session': (input: RowTarget) => ok({ terminal: input.row.kind === 'spec' ? 'term-30' : null }) })
+  const writing = stub({ 'sdd.list': () => ok(list), 'rows.sessions': sessionsBy((row) => (row.kind === 'spec' ? 'term-30' : null)) })
   view = await mount(panel, { host: writing.host })
   assert.deepEqual(buttonsOf(view, `spec:doc-${30}`), ['Show terminal', 'Open spec'])
   assert.deepEqual(buttonsOf(view, 'spec:epic-9'), ['Take over', 'Open spec'])
@@ -1461,7 +1475,7 @@ test('a spec document whose idea this host brainstormed shows Show terminal, not
   // finds that terminal by the idea the panel names with the spec.
   const { host, calls } = stub({
     'sdd.list': () => ok(SDD_LIST),
-    'row.session': (input: RowTarget) => ok({ terminal: input.row.kind === 'spec' && input.row.idea === 6 ? 'term-6' : null }),
+    'rows.sessions': sessionsBy((row) => (row.kind === 'spec' && row.idea === 6 ? 'term-6' : null)),
     'terminal.show': () => ok(null)
   })
   view = await mount(panel, { host })
@@ -1523,7 +1537,8 @@ function ledList(lead: Assignee | null): SddList {
 /** The light read of ledList: the taken rows with the same lead. */
 const ledTaken = (lead: Assignee | null): TakenList => ({
   project: HANDLE,
-  taken: [7, 9, 43].map((id) => ({ id, kind: id === 43 ? ('bug' as const) : ('epic' as const), updated_at: '2026-11-16T10:00:00Z', assignee: lead }))
+  taken: [7, 9, 43].map((id) => ({ id, kind: id === 43 ? ('bug' as const) : ('epic' as const), updated_at: '2026-11-16T10:00:00Z', assignee: lead })),
+  launches: []
 })
 
 test('rows show the assignee name', async () => {
@@ -1623,10 +1638,37 @@ async function foreignTakeOver(clock: ReturnType<typeof clockAndTimer>): Promise
   assert.deepEqual(inputsOf(epic.calls, 'epic.start'), [])
   await view.press({ text: 'Yes, take over' })
   assert.deepEqual(
-    (inputsOf(epic.calls, 'epic.start') as Array<{ epic: number; takeOver?: boolean }>).map(({ epic: id, takeOver }) => ({ id, takeOver })),
-    [{ id: 7, takeOver: true }]
+    (inputsOf(epic.calls, 'epic.start') as Array<{ epic: number; takeOver?: boolean; again?: boolean }>).map(({ epic: id, takeOver, again }) => ({ id, takeOver, again })),
+    [{ id: 7, takeOver: true, again: undefined }]
   )
 }
+
+test('a yes to Take over passes a row taken elsewhere or a start cut short, and shows an agent open here', async () => {
+  const plain = { project: HANDLE, root: ROOT, task: 43, agent: 'claude' }
+  for (const code of ['taken_elsewhere', 'start_unfinished', 'already_started', 'root_not_open']) {
+    const passes = code === 'taken_elsewhere' || code === 'start_unfinished'
+    const answer = ({ again }: { again?: boolean }) => (again ? ok({ terminal: 'term-2' }) : refused(code, 'The row is taken', 'Look at it.'))
+    const { host, calls } = stub({ 'sdd.list': () => ok(SDD_LIST), 'idea.start': answer, 'spec.start': answer })
+    view = await mount(panel, { host })
+    await view.press({ testId: 'take-over:task-43' })
+    await view.press({ text: 'Yes, take over' })
+    await view.press({ text: 'Open in terminal' })
+    assert.deepEqual(inputsOf(calls, 'idea.start'), passes ? [plain, { ...plain, again: true }] : [plain], code)
+    assert.equal(view.find({ testId: 'sheet' }) === null, passes, code)
+    // The person may still start one more agent beside the one that is open here.
+    assert.equal(view.find({ text: 'Start again' }) !== null, code === 'already_started', code)
+    await view.unmount()
+    // The epic from its screen, the same.
+    const epic = stub({ 'sdd.list': () => ok(SDD_LIST), 'epic.start': ({ again }: { again?: boolean }) => (again ? started() : refused(code, 'The row is taken', 'Look at it.')) })
+    view = await mount(panel, { host: epic.host, persisted: at(7) })
+    await view.press({ text: 'Take over' })
+    await view.press({ text: 'Yes, take over' })
+    const sent = (inputsOf(epic.calls, 'epic.start') as Array<{ again?: true }>).map(({ again }) => again)
+    assert.deepEqual(sent, passes ? [undefined, true] : [undefined], code)
+    await view.unmount()
+    view = undefined
+  }
+})
 
 test('an own taken row keeps today\'s Take over', async () => {
   // Led by the caller, and led by nobody: the question of today, and a start without the flag.
@@ -1719,6 +1761,96 @@ test('a refused start says why and keeps the sheet', async () => {
   assert.ok(view.find({ testId: 'sheet' }))
   // Nothing was started: the list is not read again.
   assert.equal(inputsOf(calls, 'sdd.list').length, reads)
+})
+
+test('a refused start of a taken row offers to start again on the person\'s word, any other refusal does not', async () => {
+  for (const code of ['already_started', 'start_unfinished', 'taken_elsewhere', 'agent_not_found']) {
+    let first = true
+    const answer = () => {
+      if (!first) return ok({ terminal: 'term-2' })
+      first = false
+      return refused(code, 'The row is taken', 'Look at it.')
+    }
+    const { host, calls } = stub({ 'idea.start': answer })
+    view = await mount(panel, { host })
+    await view.press({ testId: 'brainstorm:task-41' })
+    await view.press({ text: 'Open in terminal' })
+    const plain = { project: HANDLE, root: ROOT, task: 41, agent: 'claude' }
+    assert.deepEqual(inputsOf(calls, 'idea.start'), [plain], code)
+    if (code === 'agent_not_found') {
+      assert.equal(view.find({ text: 'Start again' }), null)
+    } else {
+      await view.press({ text: 'Start again' })
+      assert.deepEqual(inputsOf(calls, 'idea.start'), [plain, { ...plain, again: true }], code)
+      assert.equal(view.find({ testId: 'sheet' }), null)
+      assert.equal(view.find({ text: 'Start again' }), null)
+    }
+    await view.unmount()
+    view = undefined
+  }
+  // The start of an epic the same, from its screen.
+  let taken = true
+  const { host, calls } = stub({ 'epic.start': () => (taken ? refused('taken_elsewhere', 'Epic 15 is taken', 'Ask.') : started()) })
+  view = await mount(panel, { host, persisted: at(15) })
+  await view.press({ text: 'Start' })
+  taken = false
+  await view.press({ text: 'Start again' })
+  assert.deepEqual((inputsOf(calls, 'epic.start') as Array<{ again?: true }>).map(({ again }) => again), [undefined, true])
+})
+
+test('an agent a bot started shows on its row and on the screen of its epic by the next light read, and goes when it leaves', async () => {
+  const clock = clockAndTimer()
+  try {
+    let bot = false
+    let harness = 'claude'
+    const launches: TakenList['launches'] = [
+      { row: 'task-42', mode: 'review', agent: 'codex', terminal: 'term-42' },
+      { row: 'task-51', mode: 'do', agent: 'codex', terminal: 'term-51' },
+      { row: 'epic-15', mode: 'epic', agent: 'codex', terminal: 'term-15' }
+    ]
+    const { host, calls } = stub({
+      'sdd.taken': () => ok({ project: HANDLE, taken: [{ id: 43, kind: 'bug', updated_at: '2026-11-16T10:00:00Z' }, { id: 46, kind: 'task', updated_at: '2026-11-15T18:30:00Z' }], launches: bot ? launches : [] }),
+      'rows.sessions': ({ rows }: { rows: RowRef[] }) =>
+        ok(rows.map((row): RowSession => {
+          const launch = bot ? launches.find((l) => row.kind !== 'spec' && l.row === `${row.kind === 'epic' ? 'epic' : 'task'}-${row.id}`) : undefined
+          return { terminal: launch?.terminal ?? null, mode: launch?.mode ?? null }
+        })),
+      'epic.session': () => ok(session(bot ? { harness, alive: true, terminal: 'term-15', worktree: '/copies/epic-15' } : {}))
+    })
+    view = await mount(panel, { host, persisted: { plugin: { sections: { outside: false } } } })
+    const shown = () => [buttonsOf(view as TestPanel, 'idea:42'), buttonsOf(view as TestPanel, 'task:51')]
+    const minute = async () => {
+      clock.tick(POLL_TAKEN_MS)
+      await settle(view as TestPanel)
+    }
+    assert.deepEqual(shown(), [['Review'], ['Hand to agent']])
+    // Nothing started: the light read asks for no terminals.
+    await minute()
+    assert.equal(inputsOf(calls, 'rows.sessions').length, 1)
+    bot = true
+    await minute()
+    assert.deepEqual(shown(), [['Show terminal'], ['Show terminal']])
+    // The same launches the next minute: nothing is asked again, and the list was never read in full.
+    await minute()
+    assert.equal(inputsOf(calls, 'rows.sessions').length, 2)
+    assert.equal(inputsOf(calls, 'sdd.list').length, 1)
+    // The open screen of the epic follows too: its agent left, then came back.
+    await view.press({ testId: 'epic:15' })
+    assert.ok(view.find({ text: 'Show terminal' }))
+    bot = false
+    await minute()
+    assert.equal(view.find({ text: 'Show terminal' }), null)
+    assert.ok(view.find({ text: 'Start' }))
+    // Back as another harness: the screen names it, and has read the types of its roles.
+    bot = true
+    harness = 'codex'
+    await minute()
+    assert.ok(view.find({ text: 'Show terminal' }))
+    assert.deepEqual(inputsOf(calls, 'subagents.get').map((i) => (i as { harness: string }).harness), ['claude', 'codex'])
+    assert.equal(view.findAll({ type: 'Button' }).find((b) => b.text === 'Start again')?.props.disabled, false)
+  } finally {
+    clock.restore()
+  }
 })
 
 test('Decline sends nothing without a reason', async () => {
@@ -1933,13 +2065,13 @@ test('an epic In work started from its spec on this host shows the terminal it i
   // Plan & build from this Orca: the plan imported, the epic taken by the session that planned it.
   const { host, calls } = stub({
     'sdd.list': () => ok(SDD_LIST),
-    'row.session': (input: RowTarget) => ok({ terminal: input.row.kind === 'epic' && input.row.id === 7 ? 'term-spec' : null }),
+    'rows.sessions': sessionsBy((row) => (row.kind === 'epic' && row.id === 7 ? 'term-spec' : null)),
     'terminal.show': () => ok(null),
     'epic.start': () => started()
   })
   view = await mount(panel, { host })
   // The epic goes with its spec and its idea: the worker finds the terminal it inherits.
-  assert.ok((inputsOf(calls, 'row.session') as RowTarget[]).some(({ row }) => row.kind === 'epic' && row.id === 7 && row.spec === 18))
+  assert.ok((inputsOf(calls, 'rows.sessions') as Array<{ rows: RowRef[] }>).flatMap(({ rows }) => rows).some((row) => row.kind === 'epic' && row.id === 7 && row.spec === 18))
   // The row opens the screen on a press, and holds no button: Show terminal is there.
   assert.deepEqual(buttonsOf(view, 'epic:7'), [])
   await view.press({ testId: 'epic:7' })
@@ -2286,7 +2418,7 @@ test('a list the cli cannot give is said once, with no section drawn', async () 
   assert.deepEqual(boxes.map((c) => c.props.title), ['No ConPort API key'])
   assert.equal(view.find({ testId: 'section:in_work' }), null)
   // Nothing else is read for a project the CLI could not read.
-  assert.deepEqual([inputsOf(calls, 'agents.get'), inputsOf(calls, 'row.session')], [[], []])
+  assert.deepEqual([inputsOf(calls, 'agents.get'), inputsOf(calls, 'rows.sessions')], [[], []])
 })
 
 test('a folder or unbound project offers no section', async () => {

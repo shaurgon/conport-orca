@@ -1,9 +1,9 @@
 // The command lines of the conport CLI and how its answers read. No Node imports: pure.
-import type { HandMode, IdeaRow, Refusal, Result, Roles, TakeOver } from './protocol'
+import type { HandMode, IdeaRow, Refusal, Result, Roles, RowRef, StartWord } from './protocol'
 import { PLUGIN_VERSION } from './version'
 
 /** The conport CLI release the panel runs: kept equal to the CLI of the same repository. */
-export const CLI_VERSION = '0.23.0'
+export const CLI_VERSION = '0.24.0'
 
 /** How the CLI is started, as the person would type it. */
 export const CONPORT = ['npx', '-y', `conport@${CLI_VERSION}`, `--caller=conport-orca/${PLUGIN_VERSION}`]
@@ -15,15 +15,8 @@ export interface ProcessResult {
   stderr: string
   /** Set when the process could not be started or was killed for running too long. */
   failure?: string
-}
-
-/** Quotes a word for a POSIX shell unless it needs no quoting. */
-export function shellWord(word: string): string {
-  return /^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replace(/'/g, `'\\''`)}'`
-}
-
-export function commandLine(args: readonly string[]): string {
-  return args.map(shellWord).join(' ')
+  /** It was started, and killed for running too long: what it did is not known. */
+  timedOut?: true
 }
 
 /**
@@ -38,79 +31,93 @@ export function sddListArgs(project: string): string[] {
   return ['sdd', 'list', '-p', project, '--json']
 }
 
-/** The arguments of `conport sdd list --taken`: only the root tasks in progress, the light read. */
-export function sddTakenArgs(project: string): string[] {
-  return ['sdd', 'list', '--taken', '-p', project, '--json']
-}
-
-/**
- * The end of every `conport prompt` command line: `--take-over` when the person said yes to
- * taking over a row another person leads, then `--json`, always last.
- */
-const promptTail = (takeOver: boolean | undefined): string[] => (takeOver === true ? ['--take-over', '--json'] : ['--json'])
-
-/**
- * The arguments of `conport prompt idea`: the task of an agent that works an idea through with
- * the person, for this panel; `root` is where a small fix is made.
- */
-export function ideaPromptArgs(i: { task: number; project: string; agent: string; root: string } & TakeOver): string[] {
-  return ['prompt', 'idea', String(i.task), '-p', i.project, '--host', 'orca', '--agent', i.agent, '--root', i.root, ...promptTail(i.takeOver)]
-}
-
-/**
- * The arguments of `conport prompt spec`: the task of an agent that writes the plan of a spec and
- * builds it, named by the document or by the epic that has the spec; `base` is the branch the
- * epic is cut from.
- */
-export function specPromptArgs(i: {
-  target: { doc: number } | { epic: number }
+/** What every `conport orca` command line of the panel names: the project by its handle, and the repository. */
+interface OrcaPlace {
   project: string
-  agent: string
   root: string
-  base: string
-} & TakeOver): string[] {
-  const target = 'doc' in i.target ? `doc-${i.target.doc}` : `task-${i.target.epic}`
-  return ['prompt', 'spec', target, '-p', i.project, '--host', 'orca', '--agent', i.agent, '--root', i.root, '--base', i.base, ...promptTail(i.takeOver)]
 }
 
-/** The arguments of `conport proposal accept`: the idea a proposal of the team becomes. */
-export function proposalAcceptArgs(i: { doc: number; project: string }): string[] {
-  return ['proposal', 'accept', `doc-${i.doc}`, '-p', i.project, '--json']
+/** The place of a command that looks for the terminal of a row. */
+interface OrcaRowPlace extends OrcaPlace {
+  /** The terminals an earlier release of the panel remembered, as `<row>=<terminal>`. */
+  earlier?: readonly string[]
+}
+
+const placeArgs = ({ project, root, earlier = [] }: OrcaRowPlace): string[] => [
+  '-p', project, '--root', root, ...earlier.flatMap((pair) => ['--earlier', pair]), '--json'
+]
+
+/** The arguments of `conport orca taken`: the root tasks in progress and the live launches of this machine, the light read. */
+export function orcaTakenArgs(i: OrcaPlace): string[] {
+  return ['orca', 'taken', ...placeArgs({ project: i.project, root: i.root })]
+}
+
+/**
+ * A row as `conport orca` takes it: itself, then what it goes on from. The slash tells the CLI
+ * that this is known, so ConPort is not asked.
+ */
+export function rowArg(row: RowRef): string {
+  if (row.kind === 'spec') return `doc-${row.doc}/${row.idea === null ? '' : `task-${row.idea}`}`
+  if (row.kind !== 'epic') return `task-${row.id}/`
+  const from = [...(row.spec === null ? [] : [`doc-${row.spec}`]), ...(row.idea === null ? [] : [`task-${row.idea}`])]
+  return `epic-${row.id}/${from.join('/')}`
+}
+
+/** The arguments of `conport orca session`: the live terminals of the rows, answered in their order. */
+export function orcaSessionArgs(i: OrcaRowPlace & { rows: readonly RowRef[] }): string[] {
+  return ['orca', 'session', ...i.rows.map(rowArg), ...placeArgs(i)]
+}
+
+/** The arguments of `conport orca show`: the live terminal of a row comes to the front. */
+export function orcaShowArgs(i: OrcaRowPlace & { row: RowRef }): string[] {
+  return ['orca', 'show', rowArg(i.row), ...placeArgs(i)]
+}
+
+/** What an agent is started on. */
+export type StartOf =
+  | { command: 'idea'; task: number }
+  | { command: 'proposal'; doc: number }
+  | { command: 'spec'; target: { doc: number } | { epic: number } }
+  | { command: 'task'; task: number; mode: HandMode }
+  | { command: 'epic'; epic: number; harness: string; roles: Roles }
+
+/**
+ * The arguments of `conport orca idea|proposal|spec|task|epic`: the CLI opens the agent in a
+ * terminal of Orca, and `--focus` brings it to the front, for a person started it. `agentFound`:
+ * Orca runs this agent kind, though its command may not be on the PATH of the app. Only Claude
+ * Code is told the subagent types of an epic: another harness works by the role texts of the CLI.
+ */
+export function orcaStartArgs(i: OrcaRowPlace & { of: StartOf; agent: string; agentFound?: boolean } & StartWord): string[] {
+  const { of } = i
+  const what = ((): string[] => {
+    switch (of.command) {
+      case 'idea':
+        return ['idea', String(of.task)]
+      case 'proposal':
+        return ['proposal', `doc-${of.doc}`]
+      case 'spec':
+        return ['spec', 'doc' in of.target ? `doc-${of.target.doc}` : `task-${of.target.epic}`]
+      case 'task':
+        return ['task', String(of.task), '--mode', of.mode]
+      case 'epic': {
+        const { implementer, reviewer, gapHunter, finalReviewer } = of.roles
+        const types = ['--implementer', implementer, '--reviewer', reviewer, '--gap-hunter', gapHunter, '--final-reviewer', finalReviewer]
+        return ['epic', String(of.epic), ...(of.harness === 'claude' ? types : [])]
+      }
+    }
+  })()
+  return [
+    'orca', ...what, '--agent', i.agent,
+    ...(i.agentFound === true ? ['--agent-found'] : []),
+    ...(i.takeOver === true ? ['--take-over'] : []),
+    ...(i.again === true ? ['--again'] : []),
+    '--focus', ...placeArgs(i)
+  ]
 }
 
 /** The arguments of `conport proposal decline`, with the reason the proposal is answered with. */
 export function proposalDeclineArgs(i: { doc: number; project: string; reason: string }): string[] {
   return ['proposal', 'decline', `doc-${i.doc}`, '-p', i.project, '--reason', i.reason, '--json']
-}
-
-/** An epic, done by the SDD skill: in the working copy of the branch `epic-<N>`, by these subagent types. */
-export interface EpicSddPrompt extends TakeOver {
-  epic: number
-  /** The project, as the CLI takes any address of one. */
-  project: string
-  harness: string
-  worktree: string
-  /** The branch the epic was cut from and is merged into by the person. */
-  base: string
-  roles: Roles
-}
-
-/**
- * The arguments of `conport prompt epic` after the CLI itself: the task the lead session of an
- * epic is started with. Only Claude Code is told the subagent types: another harness works by the
- * role texts of the CLI.
- */
-export function epicPromptArgs(i: EpicSddPrompt): string[] {
-  const types =
-    i.harness === 'claude'
-      ? ['--implementer', i.roles.implementer, '--reviewer', i.roles.reviewer, '--gap-hunter', i.roles.gapHunter, '--final-reviewer', i.roles.finalReviewer]
-      : []
-  return ['prompt', 'epic', String(i.epic), '-p', i.project, '--harness', i.harness, '--worktree', i.worktree, '--base', i.base, ...types, ...promptTail(i.takeOver)]
-}
-
-/** The arguments of `conport prompt task`: the task of an agent that does, reviews or fixes a task outside the epics. */
-export function taskPromptArgs(i: { task: number; project: string; mode: HandMode; agent: string; root: string } & TakeOver): string[] {
-  return ['prompt', 'task', String(i.task), '-p', i.project, '--host', 'orca', '--mode', i.mode, '--agent', i.agent, '--root', i.root, ...promptTail(i.takeOver)]
 }
 
 /** The subagent type each role of an epic starts with: the types of the conport plugin. */
@@ -159,7 +166,9 @@ function asRefusal(value: unknown): Refusal | undefined {
   if (body.ok !== false || typeof body.error !== 'object' || body.error === null) return undefined
   const error = body.error as Record<string, unknown>
   const text = (v: unknown): string => (typeof v === 'string' ? v : '')
-  return { code: text(error.code) || 'refused', message: text(error.message), action: text(error.action) }
+  // The CLI adds an action of its own to a refusal of orca, worded for a terminal: the panel has its words.
+  const action = error.program === 'orca' ? '' : text(error.action)
+  return { code: text(error.code) || 'refused', message: text(error.message), action }
 }
 
 /** `<code>: <what> — <one action>`, the line a refusing command prints to its error stream. */
@@ -177,6 +186,12 @@ function refusalLine(stderr: string, exit: number | null): Refusal {
  * of the error stream.
  */
 export function interpret(program: string, result: ProcessResult, executable = program): Result<unknown> {
+  if (result.timedOut) {
+    return {
+      ok: false,
+      error: { code: 'no_answer', message: `${program} gave ${result.failure ?? 'no answer in time'}`, action: 'Check the network and that Orca is running, then press Refresh.' }
+    }
+  }
   if (result.failure !== undefined) {
     return {
       ok: false,

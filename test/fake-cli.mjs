@@ -5,8 +5,6 @@
 // `stdout` and `stderr`, and the process exits with its `code` — after `delayMs` when it has one.
 // An answer with `translatedStderr` writes that in place of `stderr` unless it was asked in English
 // (LC_ALL=C and no LANGUAGE), as a git with translations does.
-// A `prompt …` call no answer matches is answered as `conport prompt … --json` answers:
-// `{"ok": true, "text": …}`, the text made of the args (`promptText` of test/fake.ts).
 // A `-C <dir> rev-parse --show-toplevel --git-common-dir` call no answer matches is answered as
 // git answers in the main working tree of a repository.
 import { appendFileSync, readFileSync } from 'node:fs'
@@ -17,12 +15,6 @@ appendFileSync(scenario.log, JSON.stringify(args) + '\n')
 
 const joined = args.join(' ')
 const answer = scenario.answers.find((a) => joined.startsWith(a.match))
-if (answer === undefined && args[0] === 'prompt') {
-  // Quotes, a dollar, a backquote and a line end: the text must reach the agent as one argument.
-  const text = `The task of: ${joined}\nIt's "one" argument: $HOME \`x\``
-  process.stdout.write(JSON.stringify({ ok: true, text }))
-  process.exit(0)
-}
 if (answer === undefined && args[0] === '-C' && args.slice(2, 5).join(' ') === 'rev-parse --show-toplevel --git-common-dir') {
   // Unless the scenario says otherwise, every folder git is asked about is the main working tree
   // of its repository.

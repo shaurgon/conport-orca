@@ -52,13 +52,17 @@ The panel shows:
      resolution added to its description. A task the review sent back (`changes_requested`) waits
      in progress with **Fix**: the agent goes on in the same branch and its worktree, fixes what
      the latest review found and writes its fix to the journal (`journal add --kind fix`), which
-     sends the task to review again.
+     sends the task to review again. A task whose agent is open on this machine offers
+     **Show terminal** instead, whoever started it, while that agent is at the stage of the task:
+     the terminal of the one who did it does not hold its review.
 
    A row another session took — an idea or an epic in progress in ConPort, from Orca, Herdr or
    another client — says **In progress · updated** with the time of its last change, and offers
-   **Show terminal** when this Orca opened its terminal, otherwise **Take over**: the same start,
-   after the question *Another session may be working on it*. While the panel is visible it reads
-   the rows in progress once a minute (`conport sdd list --taken`) and the whole list when it
+   **Show terminal** when its terminal is open on this machine — started from the panel or by a bot
+   (see [For a bot in a terminal](#for-a-bot-in-a-terminal)) — otherwise **Take over**: the same
+   start, after the question *Another session may be working on it*. While the panel is visible it
+   reads the rows in progress and the agents started on this machine once a minute
+   (`conport orca taken`) and the whole list when it
    opens, on **Refresh**, right after a start of its own, when that light read finds the set
    changed, and every ten minutes (`conport sdd list`); a new idea or a spec uploaded elsewhere
    shows within ten minutes or on **Refresh**. A sheet left open stays when the panel closes and
@@ -90,11 +94,16 @@ The panel shows:
      working tree, takes no lock and writes no file;
    - the working copy is there and no agent works in it: **Start**, with a note that the agent
      goes on from where the work stood;
-   - the session is live — its own, or the one of its spec or idea that planned it with
-     **Plan & build** in this Orca and builds it: **Show terminal**, and **Start again**, which
+   - the session is live — its own, started here or by a bot, or the one of its spec or idea that
+     planned it with **Plan & build** in this Orca and builds it: **Show terminal**, and **Start again**, which
      asks first — it opens one more agent with the same task and leaves the first terminal open;
    - the epic is in progress in ConPort and no session of this Orca is live: **Take over**, which
      asks *Another session may be working on it* first, then starts as **Start** does.
+
+   A start the CLI refuses because the row is taken, or because an earlier start of it was cut
+   short, says so and offers **Start again** beside the refusal. A yes to **Take over** is enough for
+   both, unless an agent of the row is open on this machine: then the panel says so. A start that has
+   not answered in two minutes goes on; look for its agent in Orca before you start another.
 
    Under it, the tasks of the epic as ConPort has them, with their counts: to do, in progress,
    in review, blocked, parked (shown only when there are any) and done. Cancelled tasks are
@@ -104,6 +113,57 @@ Questions are asked in the terminal of the harness. The lead session of an epic 
 ends its turn and waits, as long as it takes; Orca shows the waiting agent as it does for any
 terminal of an agent. The panel answers nothing for you and stops nobody: to stop the work, close
 the terminal of the agent in Orca.
+
+## For a bot in a terminal
+
+The panel starts its agents with `conport orca`, and an agent in a terminal — a bot that looks
+after the project, with no panel — can run the same commands: list the work, hand a task, start the
+lead session of an epic, see what is taken. The bot and the panel see what the other started, by
+the next light read of the panel at the latest.
+
+```sh
+# The work of the project by the stages of SDD.
+npx -y conport@^0.24.0 sdd list -p <project> --json
+
+# Hand a task to an agent: to do, to review, or to fix after its review.
+npx -y conport@^0.24.0 orca task <N> --mode do --agent codex -p <project> --json
+npx -y conport@^0.24.0 orca task <N> --mode review --agent claude -p <project> --json
+npx -y conport@^0.24.0 orca task <N> --mode fix --agent codex -p <project> --json
+
+# Brainstorm an idea, accept a proposal and brainstorm it, plan and build a spec.
+npx -y conport@^0.24.0 orca idea <N> --agent claude -p <project> --json
+npx -y conport@^0.24.0 orca proposal doc-<N> --agent claude -p <project> --json
+npx -y conport@^0.24.0 orca spec doc-<N> --agent claude -p <project> --json
+
+# Start the lead session of an epic in the working copy of its branch epic-<N>.
+npx -y conport@^0.24.0 orca epic <N> --agent claude -p <project> --json
+
+# What is in progress in ConPort, and the live agents started on this machine.
+npx -y conport@^0.24.0 orca taken -p <project> --json
+
+# The live terminal of a row, and that terminal brought to the front.
+npx -y conport@^0.24.0 orca session task-<N> -p <project> --json
+npx -y conport@^0.24.0 orca show task-<N> -p <project>
+```
+
+- A row is named as `sdd list` prints it: the number of a task or an epic, `doc-<N>` of a document.
+- The agent opens in an ordinary terminal of Orca, in the background: `--focus` brings it to the
+  front. The answer names the terminal; `orca terminal read` and `orca terminal send` take it.
+- Run the commands inside the repository, or name its main working copy with `--root <path>`. The
+  repository has to be a project of Orca, and Orca has to be running: the commands never open it.
+- The agent gets the same task as from the panel, with the same checks. `--implementer`,
+  `--reviewer`, `--gap-hunter` and `--final-reviewer` choose the subagent types of an epic in Claude
+  Code.
+- A refusal exits with 1 or 2 and names one action. `already_started` carries the live terminal of
+  the row: show it. `taken_elsewhere` means that ConPort has the row in progress and no terminal of
+  it is open here; `start_unfinished` — that an earlier start was cut short and its terminal may be
+  there; it may be the start of what the row was made from, named in `row`. `--again` starts one
+  more agent in any of the three: only on the word of a person.
+  `--take-over` lets the agent take over what another person leads.
+- What was started is kept in `${XDG_STATE_HOME:-~/.local/state}/conport/orca/<project>/`, a file per
+  row that only you can read: the row, the agent, the working copy, the terminal and the time, no
+  key and no text of a task. Orca's app and the terminal of the bot have to agree on
+  `XDG_STATE_HOME`, or neither sees the starts of the other.
 
 Every command the plugin types or gives an agent carries the project and the pinned CLI release;
 the API key is never in one.
@@ -168,13 +228,14 @@ the one thing to do.
 
 ## What the plugin may do
 
-Orca asks you to approve: reading your workspaces and agents, creating terminals and typing into
-them, and its own storage. Besides that, its worker runs the `conport` CLI (through `npx`), the
-`orca` CLI and `git` as child processes with your account. Through `orca` it creates the working
-copy of an epic, opens the terminal of its harness there and brings a terminal it opened to the
-front, which the approved rights alone would not allow; of `git` it only asks whether the branch
-`epic-<N>` of an epic is there. It reads only when the panel asks — on its own only the rows in
-progress once a minute and the whole list every ten minutes, while the panel is visible — with no
+Orca asks you to approve: reading your workspaces and agents, and its own storage. Besides that,
+its worker runs the `conport` CLI (through `npx`), the `orca` CLI and `git` as child processes with
+your account, and the CLI runs `orca` and `git` in turn. Through `orca` they create the working
+copy of an epic, open the terminal of an agent and bring a terminal to the front, which the
+approved rights alone would not allow; of `git` they ask about the settings files and whether the
+branch `epic-<N>` of an epic is there. The CLI writes a file per start in your state folder (see
+[For a bot in a terminal](#for-a-bot-in-a-terminal)). It reads only when the panel asks — on its own only the rows in
+progress and the started agents once a minute and the whole list every ten minutes, while the panel is visible — with no
 status bar item and no notification. To open a spec in the dashboard it asks ConPort which team
 holds the project (`conport api projects get`).
 
